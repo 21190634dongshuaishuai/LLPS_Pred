@@ -168,3 +168,90 @@ cd ../RNAPSEC && git checkout 2c4c7889649a929020c9615a1d50f09aaed60813
 ```
 
 A100 上的自研训练、作者特征提取和两个作者基线统一使用共享 `ai` 环境。为满足 RNAPSEC 作者 AdaBoost 的 `SAMME.R` 实现，当前环境使用 scikit-learn 1.2.2；完整版本见 `requirements.txt`。作者数据、模型文件和实验产物不纳入 GitHub。
+
+## B1 首轮候选架构：单通道分子间关系
+
+B1 在已验收的 B0 直接融合路径上新增一个**单通道、条件无关**的逐残基分子间关系分支。核心研究问题：在 B0 已具备完整全局序列特征及实验条件特征的情况下，显式构建逐残基分子间潜在关系能否进一步提高 LLPS 预测能力。B1 不是最终创新模型，而是 L（自适应多尺度局部学习）、M（多通道分子关系）、C（条件驱动关系）的共同基础。
+
+### 计算流程
+
+```text
+蛋白质序列 s（长度 L）
+    ├── 冻结 ProtT5 → H [L,1024] ─────┬── masked mean → h̄ [1024]      （B0 路径原样保留）
+    │                                 │
+    ├── AAC [21]                      │
+    │                                 ↓
+    └── 逐位置 One-hot X [L,21] → Concat [H,X] [L,1045]
+                                      ↓
+                          Linear(1045,32) + LayerNorm(32)
+                                      ↓
+                                 U [L,32]
+                                      ↓
+                         R = U diag(w) Uᵀ / √32   （同种分子两个独立拷贝，保留对角线，无行 Softmax）
+                                      ↓
+                       ReLU(R) 与 ReLU(-R) 各对有效残基对取平均
+                                      ↓
+                               g_R [2]
+                                      ↓
+实验条件 C [13] → Concat [h̄, AAC, C, g_R] [1060]
+                                      ↓
+               Linear(1060,128) → ReLU → Dropout(0.1) → Linear(128,1)
+```
+
+- 关系算子为对角参数化的可学习双线性：`r_ij = u_iᵀ diag(w) u_j / √32`，`w` 允许正负、非全零初始化（全零会使 ReLU 双路在零点无梯度，分支永久死亡）。
+- 固定非线性读出 `g_R = [mean(ReLU(R)), mean(ReLU(-R))]` 无可训练参数；纯双线性加全局均值会退化为全局融合（`mean(R) = ūᵀ D ū / √d`），非线性必须在逐对关系之后、聚合之前。
+- 关系值仅依赖序列：固定模型参数下改变条件只改变最终预测，不改变关系读出。
+- 训练沿用 B0 已验收协议：AdamW lr=3e-4、Dropout 0.1、weight decay 1e-4、batch 64、原始观测等权 BCE、每 100 step 评价、step 0 仅诊断、真实单点梯形积分 AUPRC 选 checkpoint、首轮 2,000 step 预算、seed 42、seed-2026 验收划分、外层 Test 封存。
+
+### B1-Global 对照
+
+B1-Global 与 B1 使用相同投影、关系权重、读出与预测头，参数量完全一致（169,505），区别仅在计算与聚合顺序：先对投影表征取有效位置均值，再计算单一全局双线性标量，不构造 L×L 关系矩阵。B1 vs B0 回答新增关系分支是否有预测收益；B1 vs B1-Global 回答在相同参数量下，先构建逐残基对关系再聚合是否有额外价值。
+
+| 模型 | 可训练参数 | 相对 B0 |
+|---|---|---|
+| B0 | 135,681 | — |
+| B1-Global | 169,505 | +24.93% |
+| B1 | 169,505 | +24.93% |
+
+### 新增文件
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/b1_relation.py` | 关系分支模型（B1 与 B1-Global 共用）、残基 One-hot、逐残基缓存加载与核验、全矩阵/分块两条读出路径 |
+| `scripts/b1_train.py` | B1 首轮训练入口：按 construct_id 去重计算关系读出并映射回记录、B0 协议训练、g_+/g_- 与关系权重诊断 |
+| `tests/test_b1.py` | 参数量、形状、对称性、padding 不变性、手算读出示例、双线性退化等式、分块一致性、去重梯度一致、条件无关、B0 路径保持、缓存核验测试 |
+
+### 工程约束
+
+- 复用 `b0_full_embed.py` 的逐残基缓存（`residue/*.npy`）与 pooled 缓存，不重新提取 ProtT5；加载时核验缓存形状、有限值与审计序列长度。
+- 同一构建体对应多条展开记录时，同一优化步内按唯一 construct_id 去重计算关系读出，再映射回各记录，保证全部记录的梯度正确累积；投影与关系权重每步更新，不做长期缓存。
+- 长序列默认按 1,024 行分块累积正负幅度和（`--chunk-rows 0` 禁用），结果与全矩阵聚合一致（测试覆盖输出与梯度）。
+- 逐残基缓存常驻原 dtype（float16），仅批次内转 float32，限制内存占用。
+
+### 测试
+
+```bash
+PYTHONPATH=scripts python -m unittest discover -s tests -p "test_b1*.py" -v
+```
+
+### B1 训练示例
+
+以下为 A100 首轮使用的入口（数据、特征与划分路径按实际实验目录替换）：
+
+```bash
+PYTHONPATH=scripts python scripts/b1_train.py \
+  --data /data/m252202014/LLPS-Pred/b0_20261202_full_author_v4/data \
+  --features /data/m252202014/LLPS-Pred/b0_20261202_full_author_v4/llpsense_features \
+  --development-split /data/m252202014/LLPS-Pred/development_split_seed2026.json \
+  --out /data/m252202014/LLPS-Pred/b1_first_round/b1_pairwise \
+  --readout-mode pairwise \
+  --device cuda
+```
+
+B1-Global 对照将 `--readout-mode` 改为 `global`，其余参数保持一致。
+
+### 首轮边界
+
+- 本轮仅实现并验证 LLPSense 单蛋白同型关系；RNAPSEC 需先完成 RNA 编码器选型再扩展异型关系（P–P、P–R、R–R）。
+- 不扩大数据、不打开外层测试、不更换作者模型、不引入 L/M/C 模块、不重新启动常规 B0 调参。
+- 32 维投影、对角关系权重与正负幅度读出属于首版设计选择，不是已有实验结论；有效性由 B1/B1-Global/B0 同输入、同预算、同划分的匹配对照判定。
