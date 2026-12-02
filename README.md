@@ -90,3 +90,46 @@ RNAPSEC 使用相同协议，将 `--source` 改为 `RNAPSEC`，并指定对应�
 - 单折单种子结果不能证明架构优劣或跨家族泛化能力。
 - LLPSense 的全部展开输入包含派生标签，不能当作新增独立实验证据。
 - 外层测试应在模型与配置锁定后评价，不得用于反复选择架构。
+
+## 第三版：LLPSense 步级诊断与训练协议
+
+第三版固定第二版 `B0Direct`，新增以下训练与诊断能力：
+
+- 以 global step 为横坐标，默认每 100 个优化步验证一次；
+- 使用 PR 曲线梯形积分 AUPRC 选择 checkpoint，旧 AP 仅作兼容日志；
+- step 0 仅诊断未训练模型，不参与 checkpoint 选择；
+- 每次中途验证后恢复 `model.train()`，避免意外关闭 Dropout；
+- 分别保存 `batch_history.tsv` 与 `eval_history.tsv`；
+- 固定 checkpoint 记录 Train/Validation 的真实单点、全部展开和派生点指标；
+- 同时记录逐点 BCE 与原始观测等权 BCE，以及 AUPRC、AUROC、Brier、MCC、Accuracy、F1、Precision、Recall、Specificity；
+- 保存最佳 global step、停止原因、最佳权重、验证阈值和逐记录 logit/概率。
+
+新增文件：
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/b0_third_train.py` | 学习率、Dropout、Weight decay、batch size、步数预算和步级早停 |
+| `scripts/b0_third_report.py` | 学习率/Dropout/多种子比较及 global-step 诊断图 |
+| `scripts/b0_curve_replay.py` | 对既有训练补充逐 epoch 验证 BCE，并核验与原产物一致 |
+| `tests/test_b0_third.py` | AUPRC、权重口径、step 0、最佳权重恢复及训练模式测试 |
+
+第三版命令示例：
+
+```bash
+PYTHONPATH=scripts python scripts/b0_third_train.py \
+  --data /data/m252202014/LLPS-Pred/b0_20261202_full_author_v4/data \
+  --source LLPSense \
+  --outer-fold 0 \
+  --features /data/m252202014/LLPS-Pred/b0_20261202_full_author_v4/llpsense_features \
+  --out /data/m252202014/LLPS-Pred/b0_20261202_third_lr/T1 \
+  --seed 42 \
+  --lr 0.0003 \
+  --dropout 0.1 \
+  --weight-decay 0.0001 \
+  --batch-size 64 \
+  --max-steps 6000 \
+  --eval-every-steps 100 \
+  --patience-checks 20
+```
+
+诊断图依赖见 `requirements-report.txt`。实验数据、checkpoint、日志和诊断图不纳入仓库。
