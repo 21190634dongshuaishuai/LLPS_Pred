@@ -21,6 +21,13 @@ from b0_full_train import load_features, make_components
 from b0_second_train import B0Direct, prepare_conditions
 from b0_train import original_observation_weights
 from rebuild_bertig import sha
+from training_runtime import (
+    configure_deterministic_runtime,
+    device_info,
+    load_verified_split,
+    peak_memory_mib,
+    reset_peak_memory,
+)
 
 
 def auprc_score(y_true: np.ndarray, y_prob: np.ndarray) -> float:
@@ -118,8 +125,10 @@ class EarlyStopper:
         self.best_step = None
         self.best_state = None
         self.bad_checks = 0
+        self.improved_last_check = False
 
     def update(self, step: int, current: float, model: torch.nn.Module) -> bool:
+        self.improved_last_check = False
         if step == 0:
             return False  # Untrained diagnostics are never selected as a trained checkpoint.
         if not np.isfinite(current):
@@ -129,6 +138,7 @@ class EarlyStopper:
             self.best_step = step
             self.best_state = {name: value.detach().clone() for name, value in model.state_dict().items()}
             self.bad_checks = 0
+            self.improved_last_check = True
         else:
             self.bad_checks += 1
         return self.bad_checks >= self.patience_checks
@@ -151,13 +161,13 @@ def train(
     data: Path, source: str, outer_fold: int, features: Path, out: Path, seed: int,
     lr: float, dropout: float, weight_decay: float, batch_size: int,
     max_steps: int, eval_every_steps: int, patience_checks: int,
-    development_split: Path | None = None,
+    development_split: Path | None = None, device: str = "cpu",
+    require_acceptance_split: bool = False,
 ) -> dict:
     start = time.monotonic()
-    torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
-    torch.use_deterministic_algorithms(True)
+    configure_deterministic_runtime(device)
     torch.manual_seed(seed)
+    reset_peak_memory(device)
     original_rows, rows, audit = read_fold(data, source, outer_fold)
     originals = {row["id"]: row for row in original_rows}
     embeddings = load_features(features, source, outer_fold, audit)
@@ -169,10 +179,15 @@ def train(
     }
     if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
         raise ValueError("Construct-to-embedding mapping differs")
-    split_metadata = {}
-    if development_split is None:
+    if require_acceptance_split:
+        if development_split is None:
+            raise ValueError("--require-acceptance-split needs an explicit --development-split; "
+                             "the first-round comparison must not fall back to the old fold split")
+        tr, va, split_metadata = load_verified_split(development_split, rows, audit, outer_fold, source)
+    elif development_split is None:
         tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
         va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
+        split_metadata = {}
     else:
         mapping = json.loads(development_split.read_text())
         mapping["file_sha256"] = sha(development_split.read_bytes())
@@ -184,7 +199,10 @@ def train(
     train_conditions, valid_conditions, scaling = prepare_conditions(source, tr, va)
     train_input = [train_conditions, *make_components(source, tr, originals, embeddings)]
     valid_input = [valid_conditions, *make_components(source, va, originals, embeddings)]
-    y_tr = torch.tensor([row["label"] for row in tr], dtype=torch.float32)
+    # The full development tensors fit on the accelerator; move once, index per batch.
+    train_input = [tensor.to(device) for tensor in train_input]
+    valid_input = [tensor.to(device) for tensor in valid_input]
+    y_tr = torch.tensor([row["label"] for row in tr], dtype=torch.float32, device=device)
     if source == "LLPSense":
         unique_ids = {
             original_id: i for i, original_id in enumerate(dict.fromkeys(row["original_id"] for row in tr))
@@ -196,10 +214,10 @@ def train(
             raise ValueError("Original-observation weights are inconsistent")
     else:
         weights_np = np.ones(len(tr), dtype=np.float64)
-    weights = torch.from_numpy(weights_np.astype(np.float32))
+    weights = torch.from_numpy(weights_np.astype(np.float32)).to(device)
 
     input_width = sum(array.shape[1] for array in train_input)
-    model = B0Direct(input_width)
+    model = B0Direct(input_width).to(device)
     model.head[2].p = dropout
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
@@ -207,6 +225,7 @@ def train(
     out.mkdir(parents=True, exist_ok=False)
     step, epoch, stop = 0, 1, False
     stop_reason = "max_steps"
+    optimize_seconds = 0.0
     with (out / "batch_history.tsv").open("x", newline="") as batch_handle:
         batch_table = csv.writer(batch_handle, delimiter="\t")
         batch_table.writerow(("global_step", "epoch", "batch_size", "train_batch_weighted_bce"))
@@ -217,6 +236,7 @@ def train(
             for index in torch.randperm(len(y_tr), generator=generator).split(batch_size):
                 model.train()
                 optimizer.zero_grad()
+                optimize_start = time.monotonic()
                 logits = model(*(array[index] for array in train_input))
                 losses = binary_cross_entropy_with_logits(logits, y_tr[index], reduction="none")
                 loss = (losses * weights[index]).mean()
@@ -224,6 +244,7 @@ def train(
                     raise ValueError("Nonfinite training objective")
                 loss.backward()
                 optimizer.step()
+                optimize_seconds += time.monotonic() - optimize_start
                 step += 1
                 batch_table.writerow((step, epoch, len(index), loss.item()))
                 if step % eval_every_steps == 0 or step == max_steps:
@@ -267,7 +288,7 @@ def train(
             (row["id"], row["original_id"], row["group"], row["label"], int(row["true_point"]), float(logit), float(probability))
             for row, logit, probability in zip(va, valid_logits, valid_probability, strict=True)
         )
-    np.savez(out / "b0_weights.npz", **{name: value.numpy() for name, value in model.state_dict().items()})
+    np.savez(out / "b0_weights.npz", **{name: value.detach().cpu().numpy() for name, value in model.state_dict().items()})
     summary = {
         "scope": "b0_third_global_step_auprc",
         "source": source,
@@ -277,7 +298,8 @@ def train(
         "model_inputs_sha256": audit["model_inputs_sha256"],
         "pooled_sha256": feature_summary["pooled_sha256"],
         "train_code_sha256": sha(Path(__file__).read_bytes()),
-        "torch": str(torch.__version__),
+        **device_info(device),
+        "peak_memory_mib": peak_memory_mib(device),
         "architecture": "B0Direct; no component projections; no missing-mask input",
         "input_width": input_width,
         "params": sum(parameter.numel() for parameter in model.parameters()),
@@ -292,6 +314,8 @@ def train(
         "best_global_step": stopper.best_step,
         "best_auprc": stopper.best_auprc,
         "stop_reason": stop_reason,
+        "optimize_seconds": round(optimize_seconds, 2),
+        "avg_step_seconds": round(optimize_seconds / step, 6) if step else None,
         "original_train": len({row["original_id"] for row in tr}),
         "weighted_train_points": len(tr),
         "validation_true_points": len(true_va),
@@ -319,6 +343,9 @@ def main() -> None:
     parser.add_argument("--outer-fold", type=int, default=0)
     parser.add_argument("--features", type=Path, required=True)
     parser.add_argument("--development-split", type=Path)
+    parser.add_argument("--require-acceptance-split", action="store_true",
+                        help="Enforce the accepted seed-2026 split fingerprint and statistics; "
+                             "required for the unified first-round comparison runs")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, required=True)
@@ -328,6 +355,9 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=6000)
     parser.add_argument("--eval-every-steps", type=int, default=100)
     parser.add_argument("--patience-checks", type=int, default=20)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
+                        help="CPU keeps the historical single-threaded behaviour; "
+                             "the unified first-round comparison runs on CUDA")
     args = parser.parse_args()
     if args.lr <= 0 or args.weight_decay < 0 or not 0 <= args.dropout < 1:
         parser.error("Invalid optimizer or dropout setting")
@@ -337,7 +367,8 @@ def main() -> None:
         args.data, args.source, args.outer_fold, args.features, args.out, args.seed,
         args.lr, args.dropout, args.weight_decay, args.batch_size,
         args.max_steps, args.eval_every_steps, args.patience_checks,
-        development_split=args.development_split,
+        development_split=args.development_split, device=args.device,
+        require_acceptance_split=args.require_acceptance_split,
     )))
 
 

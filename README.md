@@ -255,3 +255,39 @@ B1-Global 对照将 `--readout-mode` 改为 `global`，其余参数保持一致�
 - 本轮仅实现并验证 LLPSense 单蛋白同型关系；RNAPSEC 需先完成 RNA 编码器选型再扩展异型关系（P–P、P–R、R–R）。
 - 不扩大数据、不打开外层测试、不更换作者模型、不引入 L/M/C 模块、不重新启动常规 B0 调参。
 - 32 维投影、对角关系权重与正负幅度读出属于首版设计选择，不是已有实验结论；有效性由 B1/B1-Global/B0 同输入、同预算、同划分的匹配对照判定。
+
+## 统一 GPU 训练与首轮验收口径
+
+三个模型（B0 / B1-Global / B1）的正式比较统一在 A100 CUDA 上以 FP32 训练，保留 B0 的 CPU 运行方式。
+
+### 设备与确定性
+
+- `b0_third_train.py` 新增 `--device {cpu,cuda}`（默认 `cpu`，历史行为不变）；`b1_train.py` 保持 `--device`（默认 `cuda`）。
+- 共享 `scripts/training_runtime.py`：确定性运行时（单线程、`use_deterministic_algorithms(True)`、CUDA 时自动设置 `CUBLAS_WORKSPACE_CONFIG=:4096:8`）、设备指纹（torch/CUDA/cuDNN/GPU 型号）、峰值显存统计。
+- 全部模型与输入张量统一 FP32，不引入 AMP/FP16/BF16；权重保存时统一转 CPU numpy。
+
+### seed-2026 验收划分强制校验
+
+`development_split_seed2026.json` 是唯一允许的 Train/Validation 划分，指纹与统计在 `training_runtime.py` 中固化为常量：
+
+- 划分文件 SHA-256：`74d7d5a57b7c27a0c71428da41d326397ede57a3c941a4e36aa66f209bae8431`（与 B0 最终验收 `b0_final_acceptance/dev2026_seed42/summary.json` 记录一致）。
+- 预期统计：训练原始观测 1,981、训练展开输入 31,268、验证原始观测 484、验证真实单点 180、验证展开输入 8,362、验证保护组 33。任一不符立即报错停止。
+- `b1_train.py` 的 `--development-split` 为必填参数，无任何静默回退；`b0_third_train.py` 保留旧划分用法（历史五折协议），新增 `--require-acceptance-split` 开关供首轮统一比较强制校验。
+
+### 诊断口径
+
+- 关系读出常数检测改用标准差阈值（`std < 1e-8`，阈值仅为诊断、非验收标准），分别报告记录层面与唯一构建体层面的 `g_plus_constant`、`g_minus_constant`、`constant_readout`、均值/标准差/最值、零值退化比例与相关系数，避免展开输入主导诊断。
+- 梯度与权重诊断区分四个时刻：最后一步 w 梯度范数、全程平均 w 梯度范数、最佳 checkpoint 步的 w 梯度范数、最佳 checkpoint 权重统计；另在最后一步检查投影层、LayerNorm 与关系权重均仍有非零梯度（`gradient_diagnostics.last_step_gradient_health`）。
+- `EarlyStopper` 新增 `improved_last_check` 标志，用于把最佳步的梯度统计与最佳步对齐。
+
+### 显存与效率
+
+- 关系计算保留同一优化步内按 `construct_id` 去重的机制；长序列默认按 1,024 行分块（`--chunk-rows`），分块与全矩阵的输出和梯度一致性由测试覆盖。
+- 显存不足或明显瓶颈时才考虑 activation checkpointing 等优化，且任何优化需先验证输出与梯度一致性；禁止截断序列、删除长样本或静默降低 batch size。
+
+### 新增文件
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/training_runtime.py` | 确定性运行时、设备指纹、峰值显存、验收划分指纹与统计强制校验、两层读出诊断 |
+| `tests/test_training_runtime.py` | 划分校验（指纹/统计）、常数检测（非零常数）、EarlyStopper 标志、梯度健康、CPU/GPU 一致性（无 CUDA 自动跳过）、同种子初始参数一致 |

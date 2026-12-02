@@ -35,7 +35,8 @@ def predict_logits(model: torch.nn.Module, inputs: list[torch.Tensor], batch_siz
     with torch.inference_mode():
         for start in range(0, len(inputs[0]), batch_size):
             index = slice(start, start + batch_size)
-            values.append(model(*(array[index] for array in inputs)).numpy())
+            # .cpu() keeps CPU behaviour unchanged and transfers CUDA logits correctly.
+            values.append(model(*(array[index] for array in inputs)).cpu().numpy())
     return np.concatenate(values)
 
 

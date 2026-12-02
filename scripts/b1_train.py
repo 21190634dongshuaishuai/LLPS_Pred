@@ -24,8 +24,6 @@ from __future__ import annotations
 import argparse
 import csv
 import json
-import math
-import os
 from pathlib import Path
 import time
 
@@ -33,7 +31,6 @@ import numpy as np
 import torch
 from torch.nn.functional import binary_cross_entropy_with_logits
 
-from b0_acceptance_split import apply_development_split
 from b0_full_data import read_fold
 from b0_full_train import load_features, make_components
 from b0_second_train import prepare_conditions
@@ -45,6 +42,14 @@ from b0_third_train import (
 from b0_train import original_observation_weights
 from b1_relation import B1Model, load_residue_store
 from rebuild_bertig import sha
+from training_runtime import (
+    configure_deterministic_runtime,
+    device_info,
+    load_verified_split,
+    peak_memory_mib,
+    readout_level_statistics,
+    reset_peak_memory,
+)
 
 
 def construct_sequences(original_rows: list[dict], source: str, used_ids: set[str]) -> dict[str, str]:
@@ -128,10 +133,17 @@ def evaluate_checkpoint_b1(model: torch.nn.Module, store, train_pooled: torch.Te
 
 
 def collect_readouts(model: torch.nn.Module, store, pooled: torch.Tensor, conditions: torch.Tensor,
-                     rows: list[dict], device: str, chunk_rows: int | None) -> np.ndarray:
-    """Collect the fixed-checkpoint relation readout per row for degeneracy diagnostics."""
+                     rows: list[dict], device: str, chunk_rows: int | None) -> tuple[np.ndarray, np.ndarray]:
+    """Collect the fixed-checkpoint relation readout at both diagnostic levels.
+
+    Returns (row-level [n,2], construct-level [n_unique,2]). The construct level is the
+    deduplicated basis actually computed by the relation branch; the row level shows
+    how expanded inputs reuse it, so expanded inputs cannot dominate the distribution
+    diagnostics.
+    """
     model.eval()
-    readouts: list[torch.Tensor] = []
+    row_parts: list[torch.Tensor] = []
+    unique_parts: list[torch.Tensor] = []
     batch_rows = 4096
     row_cids = [row["construct_id"] for row in rows]
     with torch.inference_mode():
@@ -142,48 +154,33 @@ def collect_readouts(model: torch.nn.Module, store, pooled: torch.Tensor, condit
             mapping = torch.tensor([position[cid] for cid in batch_cids], device=device)
             features, valid_len = store.padded_batch(unique_cids)
             readout = model.relation_readout(features.to(device), valid_len.to(device), chunk_rows)
-            readouts.append(readout[mapping].cpu())
+            unique_parts.append(readout.cpu())
+            row_parts.append(readout[mapping].cpu())
     model.train()
-    return torch.cat(readouts).numpy()
+    return torch.cat(row_parts).numpy(), torch.cat(unique_parts).numpy()
 
 
 def readout_statistics(model: torch.nn.Module, store, pooled: torch.Tensor, conditions: torch.Tensor,
                        rows: list[dict], device: str, chunk_rows: int | None) -> dict:
-    """Distributions and degeneracy checks for g_plus/g_minus (page section 5).
+    """Two-level degeneracy diagnostics (record level and unique-construct level).
 
-    A zero g_plus means every relation value of that row is <= 0 (all-negative
-    degeneracy); a zero g_minus means all >= 0. A near-constant two-dim readout or a
-    Pearson correlation close to 1 flags redundancy; the numbers are reported, not
-    interpreted as biological interaction strengths.
+    Delegates to training_runtime.readout_level_statistics; constancy uses a std
+    threshold and always records the raw std, so it is a diagnostic, not an acceptance
+    criterion.
     """
-    readouts = collect_readouts(model, store, pooled, conditions, rows, device, chunk_rows)
-    g_plus, g_minus = readouts[:, 0], readouts[:, 1]
-    plus_zero = float(np.mean(np.abs(g_plus) < 1e-8))
-    minus_zero = float(np.mean(np.abs(g_minus) < 1e-8))
-    if float(np.std(g_plus)) < 1e-12 or float(np.std(g_minus)) < 1e-12:
-        correlation = float("nan")
-    else:
-        correlation = float(np.corrcoef(g_plus, g_minus)[0, 1])
+    row_readouts, unique_readouts = collect_readouts(model, store, pooled, conditions, rows, device, chunk_rows)
     return {
-        "rows": len(rows),
-        "g_plus_mean": float(np.mean(g_plus)),
-        "g_plus_std": float(np.std(g_plus)),
-        "g_plus_min": float(np.min(g_plus)),
-        "g_plus_max": float(np.max(g_plus)),
-        "g_minus_mean": float(np.mean(g_minus)),
-        "g_minus_std": float(np.std(g_minus)),
-        "g_minus_min": float(np.min(g_minus)),
-        "g_minus_max": float(np.max(g_minus)),
-        "g_plus_all_negative_fraction": plus_zero,
-        "g_minus_all_positive_fraction": minus_zero,
-        "g_plus_g_minus_pearson": correlation,
-        "constant_readout": bool(plus_zero == 1.0 and minus_zero == 1.0),
+        "record_level": readout_level_statistics(row_readouts, "record"),
+        "construct_level": readout_level_statistics(unique_readouts, "construct"),
     }
 
 
-def relation_weight_diagnostics(model: torch.nn.Module, last_grad_norm: float | None,
-                                grad_norm_sum: float, grad_updates: int) -> dict:
-    """Learnable diagonal relation weights and their final/mean gradient norms."""
+def relation_weight_statistics(model: torch.nn.Module) -> dict:
+    """Learnable diagonal relation weights of the given model state.
+
+    Call after EarlyStopper.restore to report the best-checkpoint weights; separate
+    from gradient diagnostics, which belong to specific optimization steps.
+    """
     weights = model.relation.w.detach()
     return {
         "l2_norm": float(weights.norm()),
@@ -191,9 +188,38 @@ def relation_weight_diagnostics(model: torch.nn.Module, last_grad_norm: float | 
         "max": float(weights.max()),
         "mean_abs": float(weights.abs().mean()),
         "zero_entries": int((weights == 0).sum()),
-        "final_grad_norm": last_grad_norm,
-        "mean_grad_norm": float(grad_norm_sum / grad_updates) if grad_updates else None,
     }
+
+
+GRADIENT_PARAMETER_KEYS = (
+    "relation.proj.weight",
+    "relation.proj.bias",
+    "relation.norm.weight",
+    "relation.norm.bias",
+    "relation.w",
+)
+
+
+def gradient_health(model: torch.nn.Module) -> dict:
+    """Verify every relation-branch parameter group still receives gradients.
+
+    Checked after the last optimization step (before any zero_grad), so a None or zero
+    gradient here would mean the projection, LayerNorm, or relation weights have gone
+    dead and can no longer update.
+    """
+    health = {}
+    for key in GRADIENT_PARAMETER_KEYS:
+        parameter = dict(model.named_parameters())[key]
+        gradient = parameter.grad
+        health[key] = {
+            "has_gradient": gradient is not None,
+            "grad_norm": float(gradient.norm()) if gradient is not None else None,
+        }
+    health["all_alive"] = all(
+        entry["has_gradient"] and entry["grad_norm"] > 0.0
+        for key, entry in health.items() if key != "all_alive"
+    )
+    return health
 
 
 def length_statistics(sequences: dict[str, str]) -> dict:
@@ -214,18 +240,14 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
           readout_mode: str, device: str, chunk_rows_arg: int,
           development_split: Path | None = None) -> dict:
     start = time.monotonic()
-    if device == "cuda":
-        # Required before the first cuBLAS call for use_deterministic_algorithms(True).
-        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     if device not in ("cpu", "cuda"):
         raise ValueError("device must be 'cpu' or 'cuda'")
     chunk_rows = None if chunk_rows_arg == 0 else chunk_rows_arg
     if chunk_rows is not None and chunk_rows < 1:
         raise ValueError("chunk-rows must be positive or 0 (disable chunking)")
-    torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
-    torch.use_deterministic_algorithms(True)
+    configure_deterministic_runtime(device)
     torch.manual_seed(seed)
+    reset_peak_memory(device)
 
     original_rows, rows, audit = read_fold(data, source, outer_fold)
     originals = {row["id"]: row for row in original_rows}
@@ -241,14 +263,12 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     sequences = construct_sequences(original_rows, source, used)
     store = load_residue_store(features, used, sequences)
 
-    split_metadata = {}
+    # The acceptance split is mandatory: fingerprint and statistics are enforced so the
+    # B1 comparison can never silently fall back to the old outer-fold partition.
     if development_split is None:
-        tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
-        va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
-    else:
-        mapping_file = json.loads(development_split.read_text())
-        mapping_file["file_sha256"] = sha(development_split.read_bytes())
-        tr, va, split_metadata = apply_development_split(rows, mapping_file, audit, outer_fold, source)
+        raise ValueError("--development-split is required for B1 first round; the comparison "
+                         "must reuse the accepted seed-2026 development split explicitly")
+    tr, va, split_metadata = load_verified_split(development_split, rows, audit, outer_fold, source)
     true_va = [row for row in va if row["true_point"]]
     if not tr or not true_va or {row["label"] for row in tr} != {0, 1} or {row["label"] for row in true_va} != {0, 1}:
         raise ValueError("Development fold lacks class coverage")
@@ -260,7 +280,7 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     valid_pooled = torch.cat(valid_components, dim=1)
     input_width = train_pooled.shape[1] + train_conditions.shape[1]
 
-    y_tr = torch.tensor([row["label"] for row in tr], dtype=torch.float32)
+    y_tr = torch.tensor([row["label"] for row in tr], dtype=torch.float32, device=device)
     if source == "LLPSense":
         unique_ids = {
             original_id: i for i, original_id in enumerate(dict.fromkeys(row["original_id"] for row in tr))
@@ -272,7 +292,7 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
             raise ValueError("Original-observation weights are inconsistent")
     else:
         weights_np = np.ones(len(tr), dtype=np.float64)
-    weights = torch.from_numpy(weights_np.astype(np.float32))
+    weights = torch.from_numpy(weights_np.astype(np.float32)).to(device)
 
     model = B1Model(input_width, readout_mode=readout_mode, dropout=dropout)
     model = model.to(device)
@@ -283,7 +303,9 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     out.mkdir(parents=True, exist_ok=False)
     step, epoch, stop = 0, 1, False
     stop_reason = "max_steps"
-    grad_norm_sum, grad_updates, last_grad_norm = 0.0, 0, None
+    optimize_seconds = 0.0
+    relation_grad_norm_sum, grad_updates, last_grad_norm = 0.0, 0, None
+    best_step_grad_norm = None
     with (out / "batch_history.tsv").open("x", newline="") as batch_handle:
         batch_table = csv.writer(batch_handle, delimiter="\t")
         batch_table.writerow(("global_step", "epoch", "batch_size", "unique_constructs", "train_batch_weighted_bce"))
@@ -296,6 +318,7 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
             for index in torch.randperm(len(y_tr), generator=generator).split(batch_size):
                 model.train()
                 optimizer.zero_grad()
+                optimize_start = time.monotonic()
                 batch_index = index.tolist()
                 batch_cids = [tr[row]["construct_id"] for row in batch_index]
                 unique_cids = list(dict.fromkeys(batch_cids))
@@ -307,17 +330,20 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
                     [train_pooled[index], train_conditions[index]], dim=1
                 ).to(device)
                 logits = model.fusion_logits(b0_features, readout[mapping])
-                losses = binary_cross_entropy_with_logits(logits, y_tr[index].to(device), reduction="none")
-                loss = (losses * weights[index].to(device)).mean()
+                losses = binary_cross_entropy_with_logits(logits, y_tr[index], reduction="none")
+                loss = (losses * weights[index]).mean()
                 if not torch.isfinite(loss):
                     raise ValueError("Nonfinite training objective")
                 loss.backward()
+                # Gradient bookkeeping happens before optimizer.step() and before the
+                # next zero_grad, so the numbers belong to exactly this step.
                 grad_norm = model.relation.w.grad
                 last_grad_norm = float(grad_norm.norm()) if grad_norm is not None else None
                 if last_grad_norm is not None:
-                    grad_norm_sum += last_grad_norm
+                    relation_grad_norm_sum += last_grad_norm
                     grad_updates += 1
                 optimizer.step()
+                optimize_seconds += time.monotonic() - optimize_start
                 step += 1
                 batch_table.writerow((step, epoch, len(index), len(unique_cids), loss.item()))
                 if step % eval_every_steps == 0 or step == max_steps:
@@ -327,6 +353,10 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
                     )
                     eval_rows.append({"global_step": step, "epoch": epoch, **metrics})
                     stop = stopper.update(step, metrics["validation_true_auprc"], model)
+                    # improved_last_check refers to the AUPRC just evaluated at this
+                    # step; the w gradient captured above belongs to the same step.
+                    if stopper.improved_last_check and last_grad_norm is not None:
+                        best_step_grad_norm = last_grad_norm
                     model.train()
                     if stop:
                         stop_reason = "patience_checks"
@@ -340,6 +370,9 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
             eval_table.writeheader()
             eval_table.writerows(eval_rows)
 
+    # Gradient health belongs to the last optimization step; capture before restore
+    # overwrites parameters with the best-checkpoint state (grads are not cleared).
+    last_step_gradient_health = gradient_health(model)
     stopper.restore(model)
     restored = evaluate_checkpoint_b1(
         model, store, train_pooled, train_conditions, tr, valid_pooled, valid_conditions, va, device, chunk_rows
@@ -369,7 +402,7 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
              float(logit), float(probability))
             for row, logit, probability in zip(va, valid_logits, valid_probability, strict=True)
         )
-    np.savez(out / "b1_weights.npz", **{name: value.cpu().numpy() for name, value in model.state_dict().items()})
+    np.savez(out / "b1_weights.npz", **{name: value.detach().cpu().numpy() for name, value in model.state_dict().items()})
     train_readout_stats = readout_statistics(
         model, store, train_pooled, train_conditions, tr, device, chunk_rows
     )
@@ -385,7 +418,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         "model_inputs_sha256": audit["model_inputs_sha256"],
         "pooled_sha256": feature_summary["pooled_sha256"],
         "train_code_sha256": sha(Path(__file__).read_bytes()),
-        "torch": str(torch.__version__),
+        **device_info(device),
+        "peak_memory_mib": peak_memory_mib(device),
         "architecture": (
             "B0Direct path preserved; frozen ProtT5 residues + 21-col one-hot -> "
             "Linear(1045,32)+LayerNorm -> single-channel diagonal bilinear relation -> "
@@ -395,7 +429,6 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         "readout_mode": readout_mode,
         "relation_dim": model.relation.relation_dim,
         "chunk_rows": chunk_rows,
-        "device": device,
         "input_width": input_width,
         "params": sum(parameter.numel() for parameter in model.parameters()),
         "relation_branch_params": relation_branch_params,
@@ -411,6 +444,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         "best_global_step": stopper.best_step,
         "best_auprc": stopper.best_auprc,
         "stop_reason": stop_reason,
+        "optimize_seconds": round(optimize_seconds, 2),
+        "avg_step_seconds": round(optimize_seconds / step, 6) if step else None,
         "original_train": len({row["original_id"] for row in tr}),
         "weighted_train_points": len(tr),
         "validation_true_points": len(true_va),
@@ -421,7 +456,14 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         ])),
         **split_metadata,
         "preprocessing": scaling,
-        "relation_weights": relation_weight_diagnostics(model, last_grad_norm, grad_norm_sum, grad_updates),
+        "best_checkpoint_relation_weights": relation_weight_statistics(model),
+        "gradient_diagnostics": {
+            "last_step_w_grad_norm": last_grad_norm,
+            "mean_w_grad_norm": float(relation_grad_norm_sum / grad_updates) if grad_updates else None,
+            "best_step_w_grad_norm": best_step_grad_norm,
+            "best_step": stopper.best_step,
+            "last_step_gradient_health": last_step_gradient_health,
+        },
         "train_readout_diagnostics": train_readout_stats,
         "validation_readout_diagnostics": valid_readout_stats,
         "restored_checkpoint_metrics": restored,
@@ -442,8 +484,9 @@ def main() -> None:
                              "RNAPSEC waits for the RNA encoder selection")
     parser.add_argument("--outer-fold", type=int, default=0)
     parser.add_argument("--features", type=Path, required=True)
-    parser.add_argument("--development-split", type=Path,
-                        help="Fixed seed-2026 acceptance split produced by b0_acceptance_split.py")
+    parser.add_argument("--development-split", type=Path, required=True,
+                        help="Fixed seed-2026 acceptance split (b0_acceptance_split.py output); "
+                             "fingerprint and statistics are enforced, no fallback exists")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=0.0003)
