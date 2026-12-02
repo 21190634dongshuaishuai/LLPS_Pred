@@ -133,3 +133,38 @@ PYTHONPATH=scripts python scripts/b0_third_train.py \
 ```
 
 诊断图依赖见 `requirements-report.txt`。实验数据、checkpoint、日志和诊断图不纳入仓库。
+
+## 最终验收与作者基线
+
+新增 seed 2026 的第 0 外折内部开发划分、唯一 B0 验收入口，以及两个作者模型的同划分重训适配：
+
+| 文件 | 职责 |
+|---|---|
+| `scripts/b0_acceptance_split.py` | 在第 0 外折开发数据内按保护组生成固定 seed 2026 的 Train/Validation 映射 |
+| `scripts/author_llpsense_embed.py` | 按作者实现提取包含 EOS 的 ProtT5 均值特征 |
+| `scripts/author_baselines.py` | Author-LLPSense XGBoost 固定配置重训、Author-RNAPSEC AdaBoost 分组内层选择 |
+| `scripts/b0_acceptance_verify.py` | 验收学习轨迹、常数参考、预算、逐记录配对及训练曲线 |
+| `tests/test_b0_acceptance_split.py` | 新划分角色继承、组隔离、类别覆盖与单任务分组测试 |
+| `tests/test_author_baselines.py` | 作者条件顺序、EOS 池化、131 维输入及概率转换测试 |
+
+`b0_third_train.py` 新增可选 `--development-split`，所有标准化、损失权重和训练阳性率均基于新 Train 重新计算。原五折数据和历史实验产物不被覆盖。
+
+## 三套代码的独立管理
+
+本仓库只维护我们的自研实现和适配脚本。两个作者项目通过独立 submodule 固定到已审计提交，不把作者源码复制为自研代码：
+
+| 代码 | 独立来源 | 固定提交 |
+|---|---|---|
+| 自研 LLPS_Pred | 本仓库 | 以本仓库提交历史为准 |
+| LLPSense 作者代码 | `https://github.com/NearNiah/LLPSense` | `deddce28b2895c23cf564fbe7f8de53a2a679b58` |
+| RNAPSEC 作者代码 | `https://github.com/ycu-iil/RNAPSEC` | `2c4c7889649a929020c9615a1d50f09aaed60813` |
+
+需要本地查看作者源码时运行：
+
+```bash
+git submodule update --init third_party/LLPSense third_party/RNAPSEC
+cd third_party/LLPSense && git checkout deddce28b2895c23cf564fbe7f8de53a2a679b58
+cd ../RNAPSEC && git checkout 2c4c7889649a929020c9615a1d50f09aaed60813
+```
+
+A100 上的自研训练、作者特征提取和两个作者基线统一使用共享 `ai` 环境。为满足 RNAPSEC 作者 AdaBoost 的 `SAMME.R` 实现，当前环境使用 scikit-learn 1.2.2；完整版本见 `requirements.txt`。作者数据、模型文件和实验产物不纳入 GitHub。

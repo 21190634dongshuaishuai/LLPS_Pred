@@ -1,0 +1,6 @@
+[submodule "third_party/LLPSense"]
+	path = third_party/LLPSense
+	url = https://github.com/NearNiah/LLPSense.git
+[submodule "third_party/RNAPSEC"]
+	path = third_party/RNAPSEC
+	url = https://github.com/ycu-iil/RNAPSEC.git

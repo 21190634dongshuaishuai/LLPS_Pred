@@ -15,4 +15,6 @@ outputs/
 *.fasta
 *.fa
 *.log
+*.pkl
+*.pickle
 .DS_Store

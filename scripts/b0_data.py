@@ -266,7 +266,8 @@ def group_sequences(records: list[dict], mmseqs: str, work: Path) -> dict:
 
 
 def balanced_folds(
-    records: list[dict], indices: np.ndarray, seed_base: int, *, validation_only: bool = False
+    records: list[dict], indices: np.ndarray, seed_base: int, *, validation_only: bool = False,
+    candidate_seeds: int = 24,
 ) -> np.ndarray:
     subset = [records[int(i)] for i in indices]
     strata = np.array([
@@ -277,10 +278,15 @@ def balanced_folds(
     sources = np.array([r["source"] for r in subset])
     group_targets = {source: len(set(groups[sources == source])) * 0.2 for source in set(sources)}
     totals = np.bincount(strata, minlength=6)
-    required = [0, 1, 4, 5]
+    required = []
+    for positive, negative in ((0, 1), (4, 5)):
+        present = [index for index in (positive, negative) if totals[index] > 0]
+        if len(present) == 1:
+            raise ValueError("A task lacks binary class coverage in the candidate data")
+        required.extend(present)
     best_score = math.inf
     best = None
-    for seed in range(seed_base, seed_base + 24):
+    for seed in range(seed_base, seed_base + candidate_seeds):
         splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=seed)
         folds = [held_out for _, held_out in splitter.split(strata, strata, groups)]
         # The inner scheme uses one validation fold and the entire remainder as train.

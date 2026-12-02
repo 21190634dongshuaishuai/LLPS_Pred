@@ -14,6 +14,7 @@ import torch
 from sklearn.metrics import auc, average_precision_score, matthews_corrcoef, precision_recall_curve, roc_auc_score
 from torch.nn.functional import binary_cross_entropy_with_logits
 
+from b0_acceptance_split import apply_development_split
 from b0_curve_replay import predict_logits
 from b0_full_data import read_fold
 from b0_full_train import load_features, make_components
@@ -150,6 +151,7 @@ def train(
     data: Path, source: str, outer_fold: int, features: Path, out: Path, seed: int,
     lr: float, dropout: float, weight_decay: float, batch_size: int,
     max_steps: int, eval_every_steps: int, patience_checks: int,
+    development_split: Path | None = None,
 ) -> dict:
     start = time.monotonic()
     torch.set_num_threads(1)
@@ -167,8 +169,14 @@ def train(
     }
     if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
         raise ValueError("Construct-to-embedding mapping differs")
-    tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
-    va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
+    split_metadata = {}
+    if development_split is None:
+        tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
+        va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
+    else:
+        mapping = json.loads(development_split.read_text())
+        mapping["file_sha256"] = sha(development_split.read_bytes())
+        tr, va, split_metadata = apply_development_split(rows, mapping, audit, outer_fold, source)
     true_va = [row for row in va if row["true_point"]]
     if not tr or not true_va or {row["label"] for row in tr} != {0, 1} or {row["label"] for row in true_va} != {0, 1}:
         raise ValueError("Development fold lacks class coverage")
@@ -290,10 +298,9 @@ def train(
         "validation_all_expanded": len(va),
         "validation_groups": len({row["group"] for row in va}),
         "train_original_prevalence": float(np.mean([
-            row["label"] for row in originals.values()
-            if row["split_by_fold"][str(outer_fold)] == "train"
-            and row["source"] == source and row["has_model_input"]
+            row["label"] for row in {row["original_id"]: row for row in tr}.values()
         ])),
+        **split_metadata,
         "preprocessing": scaling,
         "restored_checkpoint_metrics": restored,
         "validation_metrics": final_metrics,
@@ -311,6 +318,7 @@ def main() -> None:
     parser.add_argument("--source", choices=("LLPSense", "RNAPSEC"), required=True)
     parser.add_argument("--outer-fold", type=int, default=0)
     parser.add_argument("--features", type=Path, required=True)
+    parser.add_argument("--development-split", type=Path)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, required=True)
@@ -329,6 +337,7 @@ def main() -> None:
         args.data, args.source, args.outer_fold, args.features, args.out, args.seed,
         args.lr, args.dropout, args.weight_decay, args.batch_size,
         args.max_steps, args.eval_every_steps, args.patience_checks,
+        development_split=args.development_split,
     )))
 
 
