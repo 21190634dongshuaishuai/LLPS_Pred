@@ -179,8 +179,10 @@ class DeviceConsistencyTests(unittest.TestCase):
         b0_features = torch.randn(3, 6)
         with torch.inference_mode():
             cpu_logits = model.fusion_logits(b0_features, model.relation_readout(features, valid_len))
-            cuda_model = B1Model(input_width=6, feature_width=10, relation_dim=4, dropout=0.0)
-            cuda_model.load_state_dict({name: value.cuda() for name, value in model.state_dict().items()})
+            # load_state_dict copies values into existing parameters, so the model must
+            # be moved to CUDA first; loading the CPU state then keeps one device.
+            cuda_model = B1Model(input_width=6, feature_width=10, relation_dim=4, dropout=0.0).cuda()
+            cuda_model.load_state_dict(model.state_dict())
             cuda_model.eval()
             cuda_logits = cuda_model.fusion_logits(
                 b0_features.cuda(), cuda_model.relation_readout(features.cuda(), valid_len.cuda())
@@ -198,8 +200,8 @@ class DeviceConsistencyTests(unittest.TestCase):
         components = torch.randn(8, 1045)
         with torch.inference_mode():
             cpu_logits = model(conditions, components)
-            cuda_model = B0Direct(1058)
-            cuda_model.load_state_dict({name: value.cuda() for name, value in model.state_dict().items()})
+            cuda_model = B0Direct(1058).cuda()
+            cuda_model.load_state_dict(model.state_dict())
             cuda_model.eval()
             cuda_logits = cuda_model(conditions.cuda(), components.cuda()).cpu()
         self.assertTrue(torch.allclose(cpu_logits, cuda_logits, atol=1e-5, rtol=1e-5))
