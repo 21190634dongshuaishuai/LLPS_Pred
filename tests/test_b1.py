@@ -21,6 +21,7 @@ from b0_second_train import B0Direct
 from b0_train import original_observation_weights
 from b1_relation import (
     B1Model,
+    LocalContext,
     RelationBranch,
     ResidueStore,
     global_relation_scalar,
@@ -30,6 +31,47 @@ from b1_relation import (
     residue_onehot,
 )
 from b1_train import collect_readouts, construct_sequences
+
+
+class B1LocalContextTests(unittest.TestCase):
+    def test_distance_scales_match_bidirectional_softmax(self):
+        module = LocalContext(feature_width=1, learnable_scales=False, head_width=1)
+        with torch.no_grad():
+            module.qkv.weight.zero_()
+            module.qkv.bias.zero_()
+            module.qkv.weight[4:, 0] = 1
+        features = torch.tensor([[1.0], [4.0], [9.0]])
+        distance = (torch.arange(3)[:, None] - torch.arange(3)).abs().float()
+        expected = torch.cat([(-distance / scale).softmax(dim=1) @ features for scale in (4, 16)], dim=1)
+        torch.testing.assert_close(module(features), expected)
+
+    def test_fixed_and_learned_scales_share_initial_forward(self):
+        torch.manual_seed(19)
+        fixed = B1Model(6, feature_width=4, local_mode="fixed")
+        torch.manual_seed(19)
+        learned = B1Model(6, feature_width=4, local_mode="learned")
+        torch.testing.assert_close(fixed.state_dict(), learned.state_dict(), rtol=0, atol=0)
+        self.assertEqual(sum(p.numel() for p in learned.parameters()) - sum(p.numel() for p in fixed.parameters()), 2)
+        residues, lengths = torch.randn(2, 6, 4), torch.tensor([3, 6])
+        torch.testing.assert_close(fixed.relation_readout(residues, lengths), learned.relation_readout(residues, lengths))
+        learned.relation_readout(residues, lengths).sum().backward()
+        gradient = learned.relation.local_context.log_scales.grad
+        self.assertTrue(torch.isfinite(gradient).all())
+        self.assertTrue(torch.all(gradient.abs() > 0))
+
+    def test_local_context_excludes_tail_padding_and_preserves_fusion_width(self):
+        torch.manual_seed(42)
+        model = B1Model(6, feature_width=4, local_mode="learned")
+        features, lengths = torch.randn(2, 6, 4), torch.tensor([3, 6])
+        changed = features.detach().clone()
+        changed[0, 3:] = 100
+        changed.requires_grad_()
+        expected = model.relation_readout(features, lengths)
+        actual = model.relation_readout(changed, lengths)
+        torch.testing.assert_close(actual, expected)
+        self.assertEqual(model.fusion_logits(torch.rand(2, 6), actual).shape, (2,))
+        actual.sum().backward()
+        torch.testing.assert_close(changed.grad[0, 3:], torch.zeros_like(changed.grad[0, 3:]), rtol=0, atol=0)
 
 
 class B1FrozenFeatureTests(unittest.TestCase):

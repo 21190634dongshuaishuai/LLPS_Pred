@@ -22,6 +22,7 @@ from b0_second_train import B0Direct, prepare_conditions
 from b0_train import original_observation_weights
 from rebuild_bertig import sha
 from training_runtime import (
+    PreparedFold,
     configure_deterministic_runtime,
     device_info,
     load_verified_split,
@@ -168,6 +169,7 @@ def train(
     development_split: Path | None = None, device: str = "cpu",
     require_acceptance_split: bool = False,
     development_cohort: Path | None = None, selection: str = "auprc",
+    prepared_fold: PreparedFold | None = None,
 ) -> dict:
     start = time.monotonic()
     if development_cohort is not None and not require_acceptance_split:
@@ -175,32 +177,39 @@ def train(
     configure_deterministic_runtime(device)
     torch.manual_seed(seed)
     reset_peak_memory(device)
-    original_rows, rows, audit = read_fold(data, source, outer_fold)
-    originals = {row["id"]: row for row in original_rows}
-    embeddings = load_features(features, source, outer_fold, audit)
-    feature_summary = json.loads((features / "embedding_summary.json").read_text())
-    used = {row["construct_id"] for row in rows}
-    expected_hashes = {
-        row["construct_id"]: sha(row["sequence"].encode())
-        for row in original_rows if row["source"] == source and row["construct_id"] in used
-    }
-    if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
-        raise ValueError("Construct-to-embedding mapping differs")
-    if require_acceptance_split:
-        if development_split is None:
-            raise ValueError("--require-acceptance-split needs an explicit --development-split; "
-                             "the first-round comparison must not fall back to the old fold split")
-        tr, va, split_metadata = load_verified_split(
-            development_split, rows, audit, outer_fold, source, development_cohort,
-        )
-    elif development_split is None:
-        tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
-        va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
-        split_metadata = {}
+    if prepared_fold is not None:
+        if development_split is not None or development_cohort is not None or require_acceptance_split:
+            raise ValueError("Choose one development fold protocol")
+        originals, embeddings, audit = prepared_fold.originals, prepared_fold.embeddings, prepared_fold.audit
+        tr, va = prepared_fold.train, prepared_fold.validation
+        feature_summary, split_metadata = prepared_fold.feature_summary, prepared_fold.split_metadata
     else:
-        mapping = json.loads(development_split.read_text())
-        mapping["file_sha256"] = sha(development_split.read_bytes())
-        tr, va, split_metadata = apply_development_split(rows, mapping, audit, outer_fold, source)
+        original_rows, rows, audit = read_fold(data, source, outer_fold)
+        originals = {row["id"]: row for row in original_rows}
+        embeddings = load_features(features, source, outer_fold, audit)
+        feature_summary = json.loads((features / "embedding_summary.json").read_text())
+        used = {row["construct_id"] for row in rows}
+        expected_hashes = {
+            row["construct_id"]: sha(row["sequence"].encode())
+            for row in original_rows if row["source"] == source and row["construct_id"] in used
+        }
+        if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
+            raise ValueError("Construct-to-embedding mapping differs")
+        if require_acceptance_split:
+            if development_split is None:
+                raise ValueError("--require-acceptance-split needs an explicit --development-split; "
+                                 "the first-round comparison must not fall back to the old fold split")
+            tr, va, split_metadata = load_verified_split(
+                development_split, rows, audit, outer_fold, source, development_cohort,
+            )
+        elif development_split is None:
+            tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
+            va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
+            split_metadata = {}
+        else:
+            mapping = json.loads(development_split.read_text())
+            mapping["file_sha256"] = sha(development_split.read_bytes())
+            tr, va, split_metadata = apply_development_split(rows, mapping, audit, outer_fold, source)
     true_va = [row for row in va if row["true_point"]]
     if not tr or not true_va or {row["label"] for row in tr} != {0, 1} or {row["label"] for row in true_va} != {0, 1}:
         raise ValueError("Development fold lacks class coverage")
@@ -258,6 +267,7 @@ def train(
                 step += 1
                 batch_table.writerow((step, epoch, len(index), loss.item()))
                 if step % eval_every_steps == 0 or step == max_steps:
+                    batch_handle.flush()
                     metrics = evaluate_checkpoint(model, train_input, valid_input, tr, va)
                     eval_rows.append({"global_step": step, "epoch": epoch, **metrics})
                     stop = stopper.update(step, metrics[selection_key], model)

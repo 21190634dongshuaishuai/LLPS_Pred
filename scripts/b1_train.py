@@ -43,6 +43,7 @@ from b0_train import original_observation_weights
 from b1_relation import B1Model, ResidueStore, load_residue_store
 from rebuild_bertig import sha
 from training_runtime import (
+    PreparedFold,
     configure_deterministic_runtime,
     device_info,
     load_verified_split,
@@ -183,16 +184,7 @@ def relation_weight_statistics(model: torch.nn.Module) -> dict:
     }
 
 
-GRADIENT_PARAMETER_KEYS = (
-    "relation.proj.weight",
-    "relation.proj.bias",
-    "relation.norm.weight",
-    "relation.norm.bias",
-    "relation.w",
-)
-
-
-def gradient_health(model: torch.nn.Module) -> dict:
+def gradient_health(model: B1Model) -> dict:
     """Verify every relation-branch parameter group still receives gradients.
 
     Checked after the last optimization step (before any zero_grad), so a None or zero
@@ -200,15 +192,14 @@ def gradient_health(model: torch.nn.Module) -> dict:
     dead and can no longer update.
     """
     health = {}
-    for key in GRADIENT_PARAMETER_KEYS:
-        parameter = dict(model.named_parameters())[key]
+    for key, parameter in model.relation.named_parameters():
         gradient = parameter.grad
-        health[key] = {
+        health[f"relation.{key}"] = {
             "has_gradient": gradient is not None,
             "grad_norm": float(gradient.norm()) if gradient is not None else None,
         }
     health["all_alive"] = all(
-        entry["has_gradient"] and entry["grad_norm"] > 0.0
+        entry["has_gradient"] and np.isfinite(entry["grad_norm"]) and entry["grad_norm"] > 0.0
         for key, entry in health.items() if key != "all_alive"
     )
     return health
@@ -231,7 +222,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
           max_steps: int, eval_every_steps: int, patience_checks: int,
           readout_mode: str, device: str, chunk_rows_arg: int,
           development_split: Path | None = None, development_cohort: Path | None = None,
-          selection: str = "auprc") -> dict:
+          selection: str = "auprc", local_mode: str = "none",
+          prepared_fold: PreparedFold | None = None) -> dict:
     start = time.monotonic()
     if device not in ("cpu", "cuda"):
         raise ValueError("device must be 'cpu' or 'cuda'")
@@ -242,25 +234,31 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     torch.manual_seed(seed)
     reset_peak_memory(device)
 
-    original_rows, rows, audit = read_fold(data, source, outer_fold)
-    originals = {row["id"]: row for row in original_rows}
-    embeddings = load_features(features, source, outer_fold, audit)
-    used = {row["construct_id"] for row in rows}
-    expected_hashes = {
-        row["construct_id"]: sha(row["sequence"].encode())
-        for row in original_rows if row["source"] == source and row["construct_id"] in used
-    }
-    feature_summary = json.loads((features / "embedding_summary.json").read_text())
-    if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
-        raise ValueError("Construct-to-embedding mapping differs from the audited sequences")
-    # The acceptance split is mandatory: fingerprint and statistics are enforced so the
-    # B1 comparison can never silently fall back to the old outer-fold partition.
-    if development_split is None:
-        raise ValueError("--development-split is required for B1 first round; the comparison "
-                         "must reuse the accepted seed-2026 development split explicitly")
-    tr, va, split_metadata = load_verified_split(
-        development_split, rows, audit, outer_fold, source, development_cohort,
-    )
+    if prepared_fold is not None:
+        if development_split is not None or development_cohort is not None:
+            raise ValueError("Choose one development fold protocol")
+        originals, embeddings, audit = prepared_fold.originals, prepared_fold.embeddings, prepared_fold.audit
+        original_rows = list(originals.values())
+        tr, va = prepared_fold.train, prepared_fold.validation
+        features = prepared_fold.features_dir
+        feature_summary, split_metadata = prepared_fold.feature_summary, prepared_fold.split_metadata
+    else:
+        original_rows, rows, audit = read_fold(data, source, outer_fold)
+        originals = {row["id"]: row for row in original_rows}
+        embeddings = load_features(features, source, outer_fold, audit)
+        used = {row["construct_id"] for row in rows}
+        expected_hashes = {
+            row["construct_id"]: sha(row["sequence"].encode())
+            for row in original_rows if row["source"] == source and row["construct_id"] in used
+        }
+        feature_summary = json.loads((features / "embedding_summary.json").read_text())
+        if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
+            raise ValueError("Construct-to-embedding mapping differs from the audited sequences")
+        if development_split is None:
+            raise ValueError("--development-split is required for the seed-2026 comparison")
+        tr, va, split_metadata = load_verified_split(
+            development_split, rows, audit, outer_fold, source, development_cohort,
+        )
     true_va = [row for row in va if row["true_point"]]
     if not tr or not true_va or {row["label"] for row in tr} != {0, 1} or {row["label"] for row in true_va} != {0, 1}:
         raise ValueError("Development fold lacks class coverage")
@@ -292,8 +290,10 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         weights_np = np.ones(len(tr), dtype=np.float64)
     weights = torch.from_numpy(weights_np.astype(np.float32)).to(device)
 
-    model = B1Model(input_width, readout_mode=readout_mode, dropout=dropout)
+    model = B1Model(input_width, readout_mode=readout_mode, dropout=dropout, local_mode=local_mode)
     model = model.to(device)
+    local = model.relation.local_context
+    initial_scales = local.scales().detach().tolist() if local is not None else None
     relation_branch_params = sum(parameter.numel() for name, parameter in model.named_parameters() if name.startswith("relation."))
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
@@ -373,6 +373,7 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     # Gradient health belongs to the last optimization step; capture before restore
     # overwrites parameters with the best-checkpoint state (grads are not cleared).
     last_step_gradient_health = gradient_health(model)
+    last_step_scales = local.scales().detach().tolist() if local is not None else None
     stopper.restore(model)
     train_restored, _ = evaluate_split_b1(
         model, store, train_pooled, train_conditions, tr, device, chunk_rows, "train",
@@ -421,11 +422,20 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         "peak_memory_mib": peak_memory_mib(device),
         "architecture": (
             "B0Direct path preserved; frozen ProtT5 residues + 21-col one-hot -> "
-            "Linear(1045,32)+LayerNorm -> single-channel diagonal bilinear relation -> "
+            f"Linear({model.relation.proj.in_features},{model.relation.relation_dim})+LayerNorm -> "
+            "single-channel diagonal bilinear relation -> "
             "fixed ReLU split readout [g_plus, g_minus]; head input width +2; "
             "condition-independent relation branch"
         ),
         "readout_mode": readout_mode,
+        "local_mode": local_mode,
+        "local_context": None if local is None else {
+            "heads": local.heads,
+            "head_width": local.head_width,
+            "initial_scales": initial_scales,
+            "best_step_scales": local.scales().detach().tolist(),
+            "last_step_scales": last_step_scales,
+        },
         "relation_dim": model.relation.relation_dim,
         "chunk_rows": chunk_rows,
         "input_width": input_width,
@@ -503,6 +513,8 @@ def main() -> None:
     parser.add_argument("--selection", choices=("auprc", "bce"), default="auprc")
     parser.add_argument("--readout-mode", choices=("pairwise", "global"), default="pairwise",
                         help="'pairwise' trains B1; 'global' trains the capacity-matched B1-Global control")
+    parser.add_argument("--local-mode", choices=("none", "fixed", "learned"), default="none",
+                        help="Add two local attention heads with fixed or learned distance scales")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--chunk-rows", type=int, default=1024,
                         help="Row-chunk size for long-sequence relation computation; 0 disables chunking")
@@ -517,7 +529,7 @@ def main() -> None:
         args.max_steps, args.eval_every_steps, args.patience_checks,
         args.readout_mode, args.device, args.chunk_rows,
         development_split=args.development_split, development_cohort=args.development_cohort,
-        selection=args.selection,
+        selection=args.selection, local_mode=args.local_mode,
     )))
 
 

@@ -9,6 +9,7 @@ old outer-fold-0 split or a re-randomized partition.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,20 @@ EXPECTED_SPLIT_COUNTS = {
 # Approximate constancy threshold for relation-readout diagnostics only; the raw std is
 # always recorded alongside, and this threshold is not an acceptance criterion by itself.
 READOUT_CONSTANT_STD_THRESHOLD = 1e-8
+
+
+@dataclass(frozen=True)
+class PreparedFold:
+    """Verified observations and frozen features for a specific evaluation protocol."""
+
+    originals: dict[str, dict]
+    train: list[dict]
+    validation: list[dict]
+    embeddings: dict[str, np.ndarray]
+    features_dir: Path
+    audit: dict
+    feature_summary: dict
+    split_metadata: dict
 
 
 def configure_deterministic_runtime(device: str) -> None:

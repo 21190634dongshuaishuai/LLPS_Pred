@@ -255,6 +255,20 @@ B1-Global 对照将 `--readout-mode` 改为 `global`，其余参数保持一致�
 绑定的已审计队列文件。队列文件记录数据及划分的 SHA-256、训练原始观测 ID 和验证
 实测点原始观测 ID，筛选保留原有分组角色和行顺序。三组比较应共用同一份队列文件。
 
+L 对照使用 `--readout-mode pairwise`，分别传 `--local-mode none`、`fixed` 和
+`learned`。L 根据序列距离与内容分数聚合双向上下文，两个注意力头各 16 维，尺度从 4
+和 16 个残基开始。两组 L 共用相同初始化和注意力结构，可学习组在对数空间更新尺度。
+
+LLPSense 作者五折使用已审核的 `cv_plan.json` 和同目录的 `features/`。将
+`DATA_DIR` 指向冻结的观测、模型输入和数据审计目录，为每一折分别运行下列入口。
+
+```bash
+PYTHONPATH=scripts python scripts/train_llpsense_author_cv.py \
+  --run-dir "$RUN_DIR" --data "$DATA_DIR" --fold 1 --model b1 --out "$OUT_DIR"
+```
+
+`--fold` 取 1 到 5，`--model` 取 `b0`、`b1`、`b1_global` 或 `l`，其中 `l` 使用可学习尺度。
+
 ### 首轮边界
 
 - 本轮仅实现并验证 LLPSense 单蛋白同型关系；RNAPSEC 需先完成 RNA 编码器选型再扩展异型关系（P–P、P–R、R–R）。

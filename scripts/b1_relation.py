@@ -37,6 +37,8 @@ ONEHOT_WIDTH = len(AMINO_ACIDS)
 FEATURE_WIDTH = PROTT5_DIM + ONEHOT_WIDTH  # 1045
 DEFAULT_RELATION_DIM = 32
 READOUT_WIDTH = 2  # [g_plus, g_minus]
+LOCAL_HEAD_WIDTH = 16
+LOCAL_INITIAL_SCALES = (4.0, 16.0)
 
 
 def residue_onehot(sequence: str) -> np.ndarray:
@@ -98,6 +100,36 @@ def global_relation_scalar(U: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return (ubar * w) @ ubar / math.sqrt(U.shape[1])
 
 
+class LocalContext(nn.Module):
+    """Bidirectional residue attention with a head-specific sequence-distance prior."""
+
+    def __init__(self, feature_width: int, learnable_scales: bool, head_width: int = LOCAL_HEAD_WIDTH) -> None:
+        super().__init__()
+        self.heads = len(LOCAL_INITIAL_SCALES)
+        self.head_width = head_width
+        self.output_width = self.heads * head_width
+        self.qkv = nn.Linear(feature_width, 3 * self.output_width)
+        log_scales = torch.tensor(LOCAL_INITIAL_SCALES, dtype=torch.float32).log()
+        if learnable_scales:
+            self.log_scales = nn.Parameter(log_scales)
+        else:
+            self.register_buffer("log_scales", log_scales)
+
+    def scales(self) -> torch.Tensor:
+        return self.log_scales.exp()
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """Mix the real positions of a single construct, with no causal mask."""
+        length = features.shape[0]
+        query, key, value = self.qkv(features).reshape(length, 3, self.heads, self.head_width).permute(1, 2, 0, 3)
+        positions = torch.arange(length, dtype=features.dtype, device=features.device)
+        distances = (positions[:, None] - positions[None, :]).abs()
+        content = (query @ key.transpose(-1, -2)) / math.sqrt(self.head_width)
+        bias = distances * (-self.log_scales).exp()[:, None, None]
+        context = (content - bias).softmax(dim=-1) @ value
+        return context.transpose(0, 1).reshape(length, self.output_width)
+
+
 class RelationBranch(nn.Module):
     """Condition-independent single-channel relation branch shared by B1 and B1-Global.
 
@@ -108,15 +140,20 @@ class RelationBranch(nn.Module):
     """
 
     def __init__(self, feature_width: int = FEATURE_WIDTH, relation_dim: int = DEFAULT_RELATION_DIM,
-                 readout_mode: str = "pairwise") -> None:
+                 readout_mode: str = "pairwise", local_mode: str = "none") -> None:
         super().__init__()
         if readout_mode not in ("pairwise", "global"):
             raise ValueError("readout_mode must be 'pairwise' or 'global'")
         if relation_dim < 1:
             raise ValueError("relation_dim must be positive")
+        if local_mode not in ("none", "fixed", "learned"):
+            raise ValueError("local_mode must be 'none', 'fixed' or 'learned'")
         self.readout_mode = readout_mode
         self.relation_dim = relation_dim
-        self.proj = nn.Linear(feature_width, relation_dim)
+        self.feature_width = feature_width
+        self.local_context = None if local_mode == "none" else LocalContext(feature_width, local_mode == "learned")
+        context_width = self.local_context.output_width if self.local_context is not None else 0
+        self.proj = nn.Linear(feature_width + context_width, relation_dim)
         self.norm = nn.LayerNorm(relation_dim)
         self.w = nn.Parameter(torch.empty(relation_dim))
         # Zero weights would force R=0; with ReLU'(0)=0 both readout paths then receive
@@ -125,8 +162,9 @@ class RelationBranch(nn.Module):
         nn.init.normal_(self.w, mean=0.0, std=0.1)
 
     def project(self, F: torch.Tensor) -> torch.Tensor:
-        """Per-position projection U = LayerNorm(Linear(F)); LayerNorm acts on the
-        relation-dim feature axis of each position with learnable affine parameters."""
+        """Project the original residues and, for an L arm, their local context."""
+        if self.local_context is not None:
+            F = torch.cat((F, self.local_context(F)), dim=-1)
         return self.norm(self.proj(F))
 
     def forward(self, F: torch.Tensor, valid_len: torch.Tensor, chunk_rows: int | None = None) -> torch.Tensor:
@@ -139,16 +177,16 @@ class RelationBranch(nn.Module):
         """
         if F.shape[0] != valid_len.shape[0]:
             raise ValueError("Batch size mismatch between features and valid lengths")
-        if F.shape[2] != self.proj.in_features:
+        if F.shape[2] != self.feature_width:
             raise ValueError("Feature width does not match the projection input")
-        U = self.project(F)
+        U = self.project(F) if self.local_context is None else None
         readouts = []
         for index, length in enumerate(valid_len.tolist()):
             if length < 1:
                 raise ValueError(f"Construct {index} has no valid residues")
             if length > F.shape[1]:
                 raise ValueError(f"Construct {index} valid length exceeds padded width")
-            U_valid = U[index, :length]
+            U_valid = self.project(F[index, :length]) if U is None else U[index, :length]
             if self.readout_mode == "global":
                 readouts.append(self._global_single(U_valid))
             else:
@@ -198,9 +236,9 @@ class B1Model(nn.Module):
 
     def __init__(self, input_width: int, feature_width: int = FEATURE_WIDTH,
                  relation_dim: int = DEFAULT_RELATION_DIM, readout_mode: str = "pairwise",
-                 dropout: float = 0.1) -> None:
+                 dropout: float = 0.1, local_mode: str = "none") -> None:
         super().__init__()
-        self.relation = RelationBranch(feature_width, relation_dim, readout_mode)
+        self.relation = RelationBranch(feature_width, relation_dim, readout_mode, local_mode)
         self.readout_mode = readout_mode
         self.head = nn.Sequential(
             nn.Linear(input_width + READOUT_WIDTH, 128),
