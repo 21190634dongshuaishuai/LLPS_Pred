@@ -250,6 +250,11 @@ PYTHONPATH=scripts python scripts/b1_train.py \
 
 B1-Global 对照将 `--readout-mode` 改为 `global`，其余参数保持一致。
 
+按验证 BCE 选模时，B0、B1-Global 和 B1 的入口均使用
+`--selection bce --patience-checks 6`。`--development-cohort` 可传入与验收划分
+绑定的已审计队列文件。队列文件记录数据及划分的 SHA-256、训练原始观测 ID 和验证
+实测点原始观测 ID，筛选保留原有分组角色和行顺序。三组比较应共用同一份队列文件。
+
 ### 首轮边界
 
 - 本轮仅实现并验证 LLPSense 单蛋白同型关系；RNAPSEC 需先完成 RNA 编码器选型再扩展异型关系（P–P、P–R、R–R）。

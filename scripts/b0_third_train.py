@@ -119,9 +119,12 @@ def evaluate_checkpoint(model: torch.nn.Module, train_input: list[torch.Tensor],
 
 
 class EarlyStopper:
-    def __init__(self, patience_checks: int) -> None:
+    def __init__(self, patience_checks: int, selection: str = "auprc") -> None:
+        if selection not in ("auprc", "bce"):
+            raise ValueError("selection must be 'auprc' or 'bce'")
         self.patience_checks = patience_checks
-        self.best_auprc = -math.inf
+        self.selection = selection
+        self.best_value = math.inf if selection == "bce" else -math.inf
         self.best_step = None
         self.best_state = None
         self.bad_checks = 0
@@ -133,8 +136,9 @@ class EarlyStopper:
             return False  # Untrained diagnostics are never selected as a trained checkpoint.
         if not np.isfinite(current):
             raise ValueError("Undefined selection metric")
-        if current > self.best_auprc:
-            self.best_auprc = current
+        improved = current < self.best_value if self.selection == "bce" else current > self.best_value
+        if improved:
+            self.best_value = current
             self.best_step = step
             self.best_state = {name: value.detach().clone() for name, value in model.state_dict().items()}
             self.bad_checks = 0
@@ -163,8 +167,11 @@ def train(
     max_steps: int, eval_every_steps: int, patience_checks: int,
     development_split: Path | None = None, device: str = "cpu",
     require_acceptance_split: bool = False,
+    development_cohort: Path | None = None, selection: str = "auprc",
 ) -> dict:
     start = time.monotonic()
+    if development_cohort is not None and not require_acceptance_split:
+        raise ValueError("--development-cohort requires --require-acceptance-split")
     configure_deterministic_runtime(device)
     torch.manual_seed(seed)
     reset_peak_memory(device)
@@ -183,7 +190,9 @@ def train(
         if development_split is None:
             raise ValueError("--require-acceptance-split needs an explicit --development-split; "
                              "the first-round comparison must not fall back to the old fold split")
-        tr, va, split_metadata = load_verified_split(development_split, rows, audit, outer_fold, source)
+        tr, va, split_metadata = load_verified_split(
+            development_split, rows, audit, outer_fold, source, development_cohort,
+        )
     elif development_split is None:
         tr = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "train"]
         va = [row for row in rows if row["split_by_fold"][str(outer_fold)] == "validation"]
@@ -221,7 +230,8 @@ def train(
     model.head[2].p = dropout
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
-    stopper = EarlyStopper(patience_checks)
+    stopper = EarlyStopper(patience_checks, selection)
+    selection_key = f"validation_true_{selection}"
     out.mkdir(parents=True, exist_ok=False)
     step, epoch, stop = 0, 1, False
     stop_reason = "max_steps"
@@ -250,7 +260,7 @@ def train(
                 if step % eval_every_steps == 0 or step == max_steps:
                     metrics = evaluate_checkpoint(model, train_input, valid_input, tr, va)
                     eval_rows.append({"global_step": step, "epoch": epoch, **metrics})
-                    stop = stopper.update(step, metrics["validation_true_auprc"], model)
+                    stop = stopper.update(step, metrics[selection_key], model)
                     model.train()
                     if stop:
                         stop_reason = "patience_checks"
@@ -266,6 +276,8 @@ def train(
 
     stopper.restore(model)
     restored = evaluate_checkpoint(model, train_input, valid_input, tr, va)
+    if not np.isclose(restored[selection_key], stopper.best_value, rtol=0, atol=1e-7):
+        raise ValueError("Restored checkpoint differs from its recorded selection metric")
     _, valid_logits = evaluate_split(model, valid_input, va, "validation")
     valid_probability = torch.from_numpy(valid_logits).sigmoid().numpy()
     y_va = np.array([row["label"] for row in va])
@@ -290,7 +302,7 @@ def train(
         )
     np.savez(out / "b0_weights.npz", **{name: value.detach().cpu().numpy() for name, value in model.state_dict().items()})
     summary = {
-        "scope": "b0_third_global_step_auprc",
+        "scope": f"b0_third_global_step_{selection}",
         "source": source,
         "seed": seed,
         "outer_fold": outer_fold,
@@ -312,7 +324,9 @@ def train(
         "patience_checks": patience_checks,
         "total_steps": step,
         "best_global_step": stopper.best_step,
-        "best_auprc": stopper.best_auprc,
+        "selection": selection,
+        "best_selection_value": stopper.best_value,
+        "best_auprc": restored["validation_true_auprc"],
         "stop_reason": stop_reason,
         "optimize_seconds": round(optimize_seconds, 2),
         "avg_step_seconds": round(optimize_seconds / step, 6) if step else None,
@@ -343,6 +357,8 @@ def main() -> None:
     parser.add_argument("--outer-fold", type=int, default=0)
     parser.add_argument("--features", type=Path, required=True)
     parser.add_argument("--development-split", type=Path)
+    parser.add_argument("--development-cohort", type=Path,
+                        help="Audited subset of the accepted training and validation roles")
     parser.add_argument("--require-acceptance-split", action="store_true",
                         help="Enforce the accepted seed-2026 split fingerprint and statistics; "
                              "required for the unified first-round comparison runs")
@@ -355,6 +371,7 @@ def main() -> None:
     parser.add_argument("--max-steps", type=int, default=6000)
     parser.add_argument("--eval-every-steps", type=int, default=100)
     parser.add_argument("--patience-checks", type=int, default=20)
+    parser.add_argument("--selection", choices=("auprc", "bce"), default="auprc")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu",
                         help="CPU keeps the historical single-threaded behaviour; "
                              "the unified first-round comparison runs on CUDA")
@@ -369,6 +386,7 @@ def main() -> None:
         args.max_steps, args.eval_every_steps, args.patience_checks,
         development_split=args.development_split, device=args.device,
         require_acceptance_split=args.require_acceptance_split,
+        development_cohort=args.development_cohort, selection=args.selection,
     )))
 
 

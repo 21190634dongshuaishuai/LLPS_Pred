@@ -2,12 +2,12 @@
 
 Protocol fixed by the Study-1 architecture page (B1 first-round section):
 
-* Data: LLPSense only, complete author data, outer fold 0 development, the fixed
+* Data: LLPSense only, outer fold 0 development, the fixed
   seed-2026 acceptance split, pooled features and residue-level ProtT5 caches reused
   from the accepted B0 run (no re-extraction, no new data, outer test stays sealed).
 * Training: AdamW(lr=3e-4, weight_decay=1e-4), Dropout 0.1, batch size 64, seed 42,
   original-observation-equal BCE, evaluation every 100 global steps, step 0 kept as an
-  untrained diagnostic only, checkpoints selected by trapezoidal true-point AUPRC,
+  untrained diagnostic only, checkpoints selected by true-point AUPRC or BCE,
   2,000-step first-round budget.
 * Relation batches: within each optimization step the relation readout is computed once
   per unique construct_id and mapped back to the expanded rows, so gradients from every
@@ -40,7 +40,7 @@ from b0_third_train import (
     metric_bundle,
 )
 from b0_train import original_observation_weights
-from b1_relation import B1Model, load_residue_store
+from b1_relation import B1Model, ResidueStore, load_residue_store
 from rebuild_bertig import sha
 from training_runtime import (
     configure_deterministic_runtime,
@@ -73,28 +73,30 @@ def construct_sequences(original_rows: list[dict], source: str, used_ids: set[st
     return mapping
 
 
-def b1_logits(model: torch.nn.Module, store, pooled: torch.Tensor, conditions: torch.Tensor,
-              row_cids: list[str], device: str, chunk_rows: int | None) -> np.ndarray:
-    """Per-row logits with per-batch construct deduplication for the relation branch.
+def fixed_readout_table(model: B1Model, store: ResidueStore, row_cids: list[str],
+                        device: str, chunk_rows: int | None) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute one readout per construct for the whole split at a fixed checkpoint."""
+    unique_cids = list(dict.fromkeys(row_cids))
+    position = {cid: index for index, cid in enumerate(unique_cids)}
+    mapping = torch.tensor([position[cid] for cid in row_cids], device=device)
+    parts = []
+    for start in range(0, len(unique_cids), 64):
+        features, valid_len = store.padded_batch(unique_cids[start:start + 64])
+        parts.append(model.relation_readout(features.to(device), valid_len, chunk_rows))
+    return torch.cat(parts), mapping
 
-    Evaluation batches mirror the B0 4096-row batching; inside each batch every unique
-    construct computes its relation readout once and expanded rows reuse the value
-    (the branch is sequence-only, so this reuse is exact for a fixed checkpoint).
-    """
+
+def b1_logits(model: B1Model, store: ResidueStore, pooled: torch.Tensor, conditions: torch.Tensor,
+              row_cids: list[str], device: str, chunk_rows: int | None) -> np.ndarray:
+    """Fuse fixed-checkpoint construct readouts with every observation's conditions."""
     outputs: list[torch.Tensor] = []
     batch_rows = 4096
     with torch.inference_mode():
+        readouts, mapping = fixed_readout_table(model, store, row_cids, device, chunk_rows)
         for start in range(0, len(row_cids), batch_rows):
-            batch_cids = row_cids[start:start + batch_rows]
-            unique_cids = list(dict.fromkeys(batch_cids))
-            position = {cid: index for index, cid in enumerate(unique_cids)}
-            mapping = torch.tensor([position[cid] for cid in batch_cids], device=device)
-            features, valid_len = store.padded_batch(unique_cids)
-            readout = model.relation_readout(features.to(device), valid_len.to(device), chunk_rows)
-            b0_features = torch.cat(
-                [pooled[start:start + batch_rows], conditions[start:start + batch_rows]], dim=1
-            ).to(device)
-            outputs.append(model.fusion_logits(b0_features, readout[mapping]).cpu())
+            batch = slice(start, start + batch_rows)
+            b0_features = torch.cat([pooled[batch], conditions[batch]], dim=1).to(device)
+            outputs.append(model.fusion_logits(b0_features, readouts[mapping[batch]]).cpu())
     return torch.cat(outputs).numpy()
 
 
@@ -132,8 +134,8 @@ def evaluate_checkpoint_b1(model: torch.nn.Module, store, train_pooled: torch.Te
     return {**train_metrics, **valid_metrics}
 
 
-def collect_readouts(model: torch.nn.Module, store, pooled: torch.Tensor, conditions: torch.Tensor,
-                     rows: list[dict], device: str, chunk_rows: int | None) -> tuple[np.ndarray, np.ndarray]:
+def collect_readouts(model: B1Model, store: ResidueStore, rows: list[dict],
+                     device: str, chunk_rows: int | None) -> tuple[np.ndarray, np.ndarray]:
     """Collect the fixed-checkpoint relation readout at both diagnostic levels.
 
     Returns (row-level [n,2], construct-level [n_unique,2]). The construct level is the
@@ -142,33 +144,23 @@ def collect_readouts(model: torch.nn.Module, store, pooled: torch.Tensor, condit
     diagnostics.
     """
     model.eval()
-    row_parts: list[torch.Tensor] = []
-    unique_parts: list[torch.Tensor] = []
-    batch_rows = 4096
     row_cids = [row["construct_id"] for row in rows]
     with torch.inference_mode():
-        for start in range(0, len(row_cids), batch_rows):
-            batch_cids = row_cids[start:start + batch_rows]
-            unique_cids = list(dict.fromkeys(batch_cids))
-            position = {cid: index for index, cid in enumerate(unique_cids)}
-            mapping = torch.tensor([position[cid] for cid in batch_cids], device=device)
-            features, valid_len = store.padded_batch(unique_cids)
-            readout = model.relation_readout(features.to(device), valid_len.to(device), chunk_rows)
-            unique_parts.append(readout.cpu())
-            row_parts.append(readout[mapping].cpu())
+        readouts, mapping = fixed_readout_table(model, store, row_cids, device, chunk_rows)
+        row_readouts = readouts[mapping].cpu().numpy()
     model.train()
-    return torch.cat(row_parts).numpy(), torch.cat(unique_parts).numpy()
+    return row_readouts, readouts.cpu().numpy()
 
 
-def readout_statistics(model: torch.nn.Module, store, pooled: torch.Tensor, conditions: torch.Tensor,
-                       rows: list[dict], device: str, chunk_rows: int | None) -> dict:
+def readout_statistics(model: B1Model, store: ResidueStore, rows: list[dict],
+                       device: str, chunk_rows: int | None) -> dict:
     """Two-level degeneracy diagnostics (record level and unique-construct level).
 
     Delegates to training_runtime.readout_level_statistics; constancy uses a std
     threshold and always records the raw std, so it is a diagnostic, not an acceptance
     criterion.
     """
-    row_readouts, unique_readouts = collect_readouts(model, store, pooled, conditions, rows, device, chunk_rows)
+    row_readouts, unique_readouts = collect_readouts(model, store, rows, device, chunk_rows)
     return {
         "record_level": readout_level_statistics(row_readouts, "record"),
         "construct_level": readout_level_statistics(unique_readouts, "construct"),
@@ -238,7 +230,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
           lr: float, dropout: float, weight_decay: float, batch_size: int,
           max_steps: int, eval_every_steps: int, patience_checks: int,
           readout_mode: str, device: str, chunk_rows_arg: int,
-          development_split: Path | None = None) -> dict:
+          development_split: Path | None = None, development_cohort: Path | None = None,
+          selection: str = "auprc") -> dict:
     start = time.monotonic()
     if device not in ("cpu", "cuda"):
         raise ValueError("device must be 'cpu' or 'cuda'")
@@ -260,24 +253,29 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     feature_summary = json.loads((features / "embedding_summary.json").read_text())
     if set(embeddings) != used or feature_summary["model_input_sha256"] != expected_hashes:
         raise ValueError("Construct-to-embedding mapping differs from the audited sequences")
-    sequences = construct_sequences(original_rows, source, used)
-    store = load_residue_store(features, used, sequences)
-
     # The acceptance split is mandatory: fingerprint and statistics are enforced so the
     # B1 comparison can never silently fall back to the old outer-fold partition.
     if development_split is None:
         raise ValueError("--development-split is required for B1 first round; the comparison "
                          "must reuse the accepted seed-2026 development split explicitly")
-    tr, va, split_metadata = load_verified_split(development_split, rows, audit, outer_fold, source)
+    tr, va, split_metadata = load_verified_split(
+        development_split, rows, audit, outer_fold, source, development_cohort,
+    )
     true_va = [row for row in va if row["true_point"]]
     if not tr or not true_va or {row["label"] for row in tr} != {0, 1} or {row["label"] for row in true_va} != {0, 1}:
         raise ValueError("Development fold lacks class coverage")
 
+    used_constructs = {row["construct_id"] for row in tr + va}
+    sequences = construct_sequences(original_rows, source, used_constructs)
+    store = load_residue_store(features, used_constructs, sequences)
+    store.preload(device)
     train_conditions, valid_conditions, scaling = prepare_conditions(source, tr, va)
     train_components = make_components(source, tr, originals, embeddings)
     valid_components = make_components(source, va, originals, embeddings)
-    train_pooled = torch.cat(train_components, dim=1)
-    valid_pooled = torch.cat(valid_components, dim=1)
+    train_pooled = torch.cat(train_components, dim=1).to(device)
+    valid_pooled = torch.cat(valid_components, dim=1).to(device)
+    train_conditions = train_conditions.to(device)
+    valid_conditions = valid_conditions.to(device)
     input_width = train_pooled.shape[1] + train_conditions.shape[1]
 
     y_tr = torch.tensor([row["label"] for row in tr], dtype=torch.float32, device=device)
@@ -299,7 +297,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     relation_branch_params = sum(parameter.numel() for name, parameter in model.named_parameters() if name.startswith("relation."))
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
-    stopper = EarlyStopper(patience_checks)
+    stopper = EarlyStopper(patience_checks, selection)
+    selection_key = f"validation_true_{selection}"
     out.mkdir(parents=True, exist_ok=False)
     step, epoch, stop = 0, 1, False
     stop_reason = "max_steps"
@@ -325,10 +324,10 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
                 position = {cid: order for order, cid in enumerate(unique_cids)}
                 mapping = torch.tensor([position[cid] for cid in batch_cids], device=device)
                 features_batch, valid_len = store.padded_batch(unique_cids)
-                readout = model.relation_readout(features_batch.to(device), valid_len.to(device), chunk_rows)
+                readout = model.relation_readout(features_batch, valid_len, chunk_rows)
                 b0_features = torch.cat(
                     [train_pooled[index], train_conditions[index]], dim=1
-                ).to(device)
+                )
                 logits = model.fusion_logits(b0_features, readout[mapping])
                 losses = binary_cross_entropy_with_logits(logits, y_tr[index], reduction="none")
                 loss = (losses * weights[index]).mean()
@@ -347,13 +346,14 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
                 step += 1
                 batch_table.writerow((step, epoch, len(index), len(unique_cids), loss.item()))
                 if step % eval_every_steps == 0 or step == max_steps:
+                    batch_handle.flush()
                     metrics = evaluate_checkpoint_b1(
                         model, store, train_pooled, train_conditions, tr,
                         valid_pooled, valid_conditions, va, device, chunk_rows
                     )
                     eval_rows.append({"global_step": step, "epoch": epoch, **metrics})
-                    stop = stopper.update(step, metrics["validation_true_auprc"], model)
-                    # improved_last_check refers to the AUPRC just evaluated at this
+                    stop = stopper.update(step, metrics[selection_key], model)
+                    # improved_last_check refers to the selection metric just evaluated at this
                     # step; the w gradient captured above belongs to the same step.
                     if stopper.improved_last_check and last_grad_norm is not None:
                         best_step_grad_norm = last_grad_norm
@@ -374,12 +374,15 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
     # overwrites parameters with the best-checkpoint state (grads are not cleared).
     last_step_gradient_health = gradient_health(model)
     stopper.restore(model)
-    restored = evaluate_checkpoint_b1(
-        model, store, train_pooled, train_conditions, tr, valid_pooled, valid_conditions, va, device, chunk_rows
+    train_restored, _ = evaluate_split_b1(
+        model, store, train_pooled, train_conditions, tr, device, chunk_rows, "train",
     )
-    _, valid_logits = evaluate_split_b1(
+    validation_restored, valid_logits = evaluate_split_b1(
         model, store, valid_pooled, valid_conditions, va, device, chunk_rows, "validation"
     )
+    restored = {**train_restored, **validation_restored}
+    if not np.isclose(restored[selection_key], stopper.best_value, rtol=0, atol=1e-7):
+        raise ValueError("Restored checkpoint differs from its recorded selection metric")
     valid_probability = torch.from_numpy(valid_logits).sigmoid().numpy()
     y_va = np.array([row["label"] for row in va])
     true_indices = np.array([i for i, row in enumerate(va) if row["true_point"]])
@@ -403,12 +406,8 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
             for row, logit, probability in zip(va, valid_logits, valid_probability, strict=True)
         )
     np.savez(out / "b1_weights.npz", **{name: value.detach().cpu().numpy() for name, value in model.state_dict().items()})
-    train_readout_stats = readout_statistics(
-        model, store, train_pooled, train_conditions, tr, device, chunk_rows
-    )
-    valid_readout_stats = readout_statistics(
-        model, store, valid_pooled, valid_conditions, va, device, chunk_rows
-    )
+    train_readout_stats = readout_statistics(model, store, tr, device, chunk_rows)
+    valid_readout_stats = readout_statistics(model, store, va, device, chunk_rows)
     summary = {
         "scope": "b1_first_round_relation_branch",
         "source": source,
@@ -442,7 +441,9 @@ def train(data: Path, source: str, outer_fold: int, features: Path, out: Path, s
         "patience_checks": patience_checks,
         "total_steps": step,
         "best_global_step": stopper.best_step,
-        "best_auprc": stopper.best_auprc,
+        "selection": selection,
+        "best_selection_value": stopper.best_value,
+        "best_auprc": restored["validation_true_auprc"],
         "stop_reason": stop_reason,
         "optimize_seconds": round(optimize_seconds, 2),
         "avg_step_seconds": round(optimize_seconds / step, 6) if step else None,
@@ -487,6 +488,8 @@ def main() -> None:
     parser.add_argument("--development-split", type=Path, required=True,
                         help="Fixed seed-2026 acceptance split (b0_acceptance_split.py output); "
                              "fingerprint and statistics are enforced, no fallback exists")
+    parser.add_argument("--development-cohort", type=Path,
+                        help="Audited subset of the accepted training and validation roles")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--lr", type=float, default=0.0003)
@@ -497,6 +500,7 @@ def main() -> None:
                         help="First-round budget mirrors the accepted B0 run")
     parser.add_argument("--eval-every-steps", type=int, default=100)
     parser.add_argument("--patience-checks", type=int, default=20)
+    parser.add_argument("--selection", choices=("auprc", "bce"), default="auprc")
     parser.add_argument("--readout-mode", choices=("pairwise", "global"), default="pairwise",
                         help="'pairwise' trains B1; 'global' trains the capacity-matched B1-Global control")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
@@ -512,7 +516,8 @@ def main() -> None:
         args.lr, args.dropout, args.weight_decay, args.batch_size,
         args.max_steps, args.eval_every_steps, args.patience_checks,
         args.readout_mode, args.device, args.chunk_rows,
-        development_split=args.development_split,
+        development_split=args.development_split, development_cohort=args.development_cohort,
+        selection=args.selection,
     )))
 
 

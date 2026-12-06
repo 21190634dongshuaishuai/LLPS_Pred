@@ -87,7 +87,8 @@ def peak_memory_mib(device: str) -> float | None:
 
 
 def load_verified_split(split_path: Path, rows: list[dict], audit: dict,
-                        outer_fold: int, source: str) -> tuple[list[dict], list[dict], dict]:
+                        outer_fold: int, source: str,
+                        cohort_path: Path | None = None) -> tuple[list[dict], list[dict], dict]:
     """Load the acceptance split with fingerprint and statistics enforcement.
 
     Verifies, in order: file SHA-256 equals the accepted fingerprint; the mapping
@@ -106,7 +107,43 @@ def load_verified_split(split_path: Path, rows: list[dict], audit: dict,
     statistics = verify_acceptance_statistics(train_rows, validation_rows)
     metadata["accepted_split_statistics"] = statistics
     metadata["expected_split_sha256"] = EXPECTED_SPLIT_SHA256
+    if cohort_path is not None:
+        train_rows, validation_rows, cohort_metadata = load_development_cohort(
+            cohort_path, train_rows, validation_rows, audit, fingerprint,
+        )
+        metadata.update(cohort_metadata)
     return train_rows, validation_rows, metadata
+
+
+def load_development_cohort(path: Path, train: list[dict], validation: list[dict],
+                            audit: dict, split_fingerprint: str) -> tuple[list[dict], list[dict], dict]:
+    """Match an audited cohort to its original development roles and measured validation points."""
+    payload = path.read_bytes()
+    cohort = json.loads(payload)
+    expected = {
+        "schema": "verified_development_cohort_v1",
+        "original_records_sha256": audit["original_records_sha256"],
+        "model_inputs_sha256": audit["model_inputs_sha256"],
+        "development_split_sha256": split_fingerprint,
+    }
+    if any(cohort.get(key) != value for key, value in expected.items()):
+        raise ValueError("Development cohort fingerprint differs from the accepted data or split")
+
+    def retain(rows: list[dict], key: str) -> list[dict]:
+        ids = cohort.get(key)
+        if not isinstance(ids, list) or not ids or not all(isinstance(value, str) and value for value in ids):
+            raise ValueError(f"Invalid development cohort identifiers in {key}")
+        requested = set(ids)
+        selected = [row for row in rows if row["original_id"] in requested]
+        if len(requested) != len(ids) or {row["original_id"] for row in selected} != requested:
+            raise ValueError(f"Development cohort has duplicate or out-of-role identifiers in {key}")
+        return selected
+
+    train = retain(train, "train_original_ids")
+    validation = retain([row for row in validation if row["true_point"]], "validation_original_ids")
+    if len(validation) != len(cohort["validation_original_ids"]):
+        raise ValueError("A development cohort observation has multiple measured validation inputs")
+    return train, validation, {"development_cohort_sha256": sha(payload)}
 
 
 def verify_acceptance_statistics(train_rows: list[dict], validation_rows: list[dict]) -> dict:

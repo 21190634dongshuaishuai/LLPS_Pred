@@ -23,6 +23,7 @@ from training_runtime import (
     READOUT_CONSTANT_STD_THRESHOLD,
     configure_deterministic_runtime,
     device_info,
+    load_development_cohort,
     load_verified_split,
     readout_level_statistics,
     verify_acceptance_statistics,
@@ -137,6 +138,18 @@ class ReadoutConstancyTests(unittest.TestCase):
 
 
 class EarlyStopperFlagTests(unittest.TestCase):
+    def test_bce_selects_and_restores_the_earliest_minimum(self):
+        model = torch.nn.Linear(1, 1)
+        stopper = EarlyStopper(2, selection="bce")
+        with torch.no_grad():
+            for step, bce in ((0, 0.1), (100, 0.7), (200, 0.6), (300, 0.6), (400, 0.8)):
+                model.weight.fill_(step)
+                self.assertEqual(stopper.update(step, bce, model), step == 400)
+        self.assertEqual(stopper.best_step, 200)
+        self.assertEqual(stopper.best_value, 0.6)
+        stopper.restore(model)
+        self.assertEqual(model.weight.item(), 200)
+
     def test_improved_last_check_tracks_best_updates(self):
         model = torch.nn.Linear(1, 1)
         stopper = EarlyStopper(5)
@@ -148,6 +161,39 @@ class EarlyStopperFlagTests(unittest.TestCase):
         self.assertFalse(stopper.update(200, 0.4, model))
         self.assertFalse(stopper.improved_last_check)
         self.assertEqual(stopper.best_step, 100)
+
+
+class DevelopmentCohortTests(unittest.TestCase):
+    def test_uses_original_roles_and_keeps_only_validation_true_points(self):
+        train = [
+            {"original_id": "train_a", "id": "a1", "true_point": False},
+            {"original_id": "train_b", "id": "b1", "true_point": True},
+            {"original_id": "train_a", "id": "a2", "true_point": False},
+        ]
+        validation = [
+            {"original_id": "val_a", "id": "v1", "true_point": True},
+            {"original_id": "val_b", "id": "v2", "true_point": False},
+        ]
+        audit = {"original_records_sha256": "a" * 64, "model_inputs_sha256": "b" * 64}
+        cohort = {
+            "schema": "verified_development_cohort_v1", **audit,
+            "development_split_sha256": "c" * 64,
+            "train_original_ids": ["train_a"], "validation_original_ids": ["val_a"],
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "cohort.json"
+            path.write_text(json.dumps(cohort))
+            actual_train, actual_val, metadata = load_development_cohort(path, train, validation, audit, "c" * 64)
+            self.assertEqual([row["id"] for row in actual_train], ["a1", "a2"])
+            self.assertEqual([row["id"] for row in actual_val], ["v1"])
+            self.assertIn("development_cohort_sha256", metadata)
+            for invalid_id in ("train_b", "val_b", "holdout"):
+                cohort["validation_original_ids"] = [invalid_id]
+                path.write_text(json.dumps(cohort))
+                with self.assertRaises(ValueError):
+                    load_development_cohort(path, train, validation, audit, "c" * 64)
+            with self.assertRaisesRegex(ValueError, "fingerprint"):
+                load_development_cohort(path, train, validation, audit, "d" * 64)
 
 
 class GradientHealthTests(unittest.TestCase):

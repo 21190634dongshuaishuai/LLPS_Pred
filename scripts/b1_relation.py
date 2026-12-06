@@ -143,8 +143,7 @@ class RelationBranch(nn.Module):
             raise ValueError("Feature width does not match the projection input")
         U = self.project(F)
         readouts = []
-        for index in range(U.shape[0]):
-            length = int(valid_len[index])
+        for index, length in enumerate(valid_len.tolist()):
             if length < 1:
                 raise ValueError(f"Construct {index} has no valid residues")
             if length > F.shape[1]:
@@ -228,44 +227,45 @@ class B1Model(nn.Module):
 class ResidueStore:
     """Per-construct residue features and sequences for on-the-fly relation batches.
 
-    Residue caches stay in their on-disk dtype (float16 as produced by b0_full_embed)
-    to bound resident memory; each batch converts only the needed constructs to
-    float32. Padding rows are zero-filled and are excluded from relation computation
-    by the valid_len slicing inside RelationBranch.
+    Frozen input tensors can be preloaded on the training device, or built on demand
+    from the on-disk dtype. The trainable projection and relation readout are evaluated
+    from these inputs at every update.
     """
 
     def __init__(self, residues: dict[str, np.ndarray], sequences: dict[str, str]) -> None:
         self.residues = residues
         self.sequences = sequences
+        self.frozen_features: dict[str, torch.Tensor] | None = None
 
     def __len__(self) -> int:
         return len(self.residues)
 
-    def padded_batch(self, construct_ids: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Build [n, Lmax, 1045] float32 features and [n] valid lengths for a batch.
+    def _construct_features(self, cid: str) -> torch.Tensor:
+        if cid not in self.residues or cid not in self.sequences:
+            raise ValueError(f"Construct {cid} is missing from the residue store")
+        hidden = self.residues[cid].astype(np.float32)
+        onehot = residue_onehot(self.sequences[cid])
+        if hidden.shape[0] != onehot.shape[0]:
+            raise ValueError(f"Residue cache length differs from sequence length: {cid}")
+        return torch.from_numpy(np.concatenate([hidden, onehot], axis=1))
 
-        One-hot construction and float conversion happen per batch, so the trainable
-        projection never sees a stale cached relation output; only the frozen ProtT5
-        features are cached long-term.
-        """
+    def preload(self, device: str) -> None:
+        """Transfer the immutable per-residue inputs once before training."""
+        self.frozen_features = {cid: self._construct_features(cid).to(device) for cid in self.residues}
+
+    def padded_batch(self, construct_ids: list[str]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Build [n, Lmax, 1045] float32 features and CPU valid lengths for a batch."""
         if not construct_ids:
             raise ValueError("Empty relation batch")
-        per_construct = []
-        for cid in construct_ids:
-            if cid not in self.residues or cid not in self.sequences:
-                raise ValueError(f"Construct {cid} is missing from the residue store")
-            hidden = self.residues[cid].astype(np.float32)
-            onehot = residue_onehot(self.sequences[cid])
-            if hidden.shape[0] != onehot.shape[0]:
-                raise ValueError(f"Residue cache length differs from sequence length: {cid}")
-            per_construct.append(torch.from_numpy(np.concatenate([hidden, onehot], axis=1)))
-        max_length = max(item.shape[0] for item in per_construct)
+        if self.frozen_features is None:
+            per_construct = [self._construct_features(cid) for cid in construct_ids]
+        else:
+            per_construct = [self.frozen_features[cid] for cid in construct_ids]
+        valid = [item.shape[0] for item in per_construct]
         width = per_construct[0].shape[1]
-        padded = torch.zeros(len(per_construct), max_length, width, dtype=torch.float32)
-        valid = []
+        padded = per_construct[0].new_zeros((len(per_construct), max(valid), width))
         for index, item in enumerate(per_construct):
             padded[index, :item.shape[0]] = item
-            valid.append(item.shape[0])
         return padded, torch.tensor(valid, dtype=torch.int64)
 
 

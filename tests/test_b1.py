@@ -22,13 +22,36 @@ from b0_train import original_observation_weights
 from b1_relation import (
     B1Model,
     RelationBranch,
+    ResidueStore,
     global_relation_scalar,
     load_residue_store,
     pairwise_readout_from_matrix,
     pairwise_relation_matrix,
     residue_onehot,
 )
-from b1_train import construct_sequences
+from b1_train import collect_readouts, construct_sequences
+
+
+class B1FrozenFeatureTests(unittest.TestCase):
+    def test_preloaded_features_equal_the_original_padded_inputs(self):
+        store = ResidueStore(
+            {"a": np.ones((2, 1024), dtype=np.float16), "b": np.zeros((1, 1024), dtype=np.float16)},
+            {"a": "AX", "b": "C"},
+        )
+        expected, expected_lengths = store.padded_batch(["b", "a"])
+        store.preload("cpu")
+        actual, actual_lengths = store.padded_batch(["b", "a"])
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual_lengths, expected_lengths, rtol=0, atol=0)
+
+    def test_construct_readout_counts_are_global(self):
+        store = ResidueStore({"a": np.ones((2, 1024), dtype=np.float16)}, {"a": "AX"})
+        model = B1Model(input_width=6)
+        rows = [{"construct_id": "a"}] * 4100
+        per_row, per_construct = collect_readouts(model, store, rows, "cpu", None)
+        self.assertEqual(per_row.shape, (4100, 2))
+        self.assertEqual(per_construct.shape, (1, 2))
+        np.testing.assert_array_equal(per_row[-1], per_construct[0])
 
 
 class B1ParameterCountTests(unittest.TestCase):
